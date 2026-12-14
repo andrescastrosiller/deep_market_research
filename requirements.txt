@@ -1,0 +1,11 @@
+# Python 3.11 or later
+anthropic>=1.17,<2
+openai>=2.7,<3
+pandas>=2.3,<3
+requests>=2.32
+beautifulsoup4>=4.14
+python-dotenv>=1.2
+pydantic>=2.11
+ipykernel>=7.1
+gradio>=5.40
+python-docx>=1.1
