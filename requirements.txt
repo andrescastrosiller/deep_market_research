@@ -9,3 +9,4 @@ pydantic>=2.11
 ipykernel>=7.1
 gradio>=5.40
 python-docx>=1.1
+sentence-transformers>=3.0  # optional: embeddings.py (pulls in PyTorch, ~1.5 GB with the model)

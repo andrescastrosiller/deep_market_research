@@ -31,6 +31,8 @@ def parse_args(argv=None):
                    help="also run the analyst agent with these models")
     p.add_argument("--analyst-on", default=d.analyst_on, metavar="LABEL",
                    help="brief the analyst builds on (default: the best scored)")
+    p.add_argument("--timeline-days", type=int, default=d.analyst_timeline_days, metavar="N",
+                   help="older headlines the analyst sees, as a timeline (0 = off)")
     p.add_argument("--fast-model", default=d.fast_model, metavar="LABEL",
                    help="cheap model that plans the searches and reads the articles")
 
@@ -94,6 +96,7 @@ def config_from(args) -> brief.Config:
         use_cache=not args.no_cache,
         analyst_models=args.analyst,
         analyst_on=args.analyst_on,
+        analyst_timeline_days=args.timeline_days,
         save=not args.no_save,
         out_dir=args.out,
     )

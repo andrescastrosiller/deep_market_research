@@ -11,8 +11,9 @@ It works with any model, because it only needs one function:
 
 The agent works in four steps:
 
-    1. plan      model call: read the brief and every headline, choose the questions the news can best
-                 answer and, for each, the stories worth reading in full
+    1. plan      model call: read the brief, every headline, a background briefing (industry history, Mexico's
+                 macroeconomy, precedents) and an optional 12-month timeline; choose the questions the
+                 material can best answer and, for each, the stories worth reading in full
     2. research  plain Python: pull the full text of those stories (fetching articles if needed)
     3. write     model call: write the analyst brief from the brief, the plan and the evidence
     4. review    plain Python check of citations and sections; if something is wrong, one more model
@@ -40,7 +41,68 @@ from typing import Callable
 
 LLM = Callable[[str, str], tuple[str, int, int]]
 
+# Splits a prompt into the part shared by several calls (before it) and the part only this call has (after it).
+# Claude caches the shared part, so the second call reads it at a tenth of the price; other providers get a
+# blank line instead (brief.call_model). Everything before it must be byte-identical between the calls.
+CACHE_BREAK = "\n\n<<<cache-break>>>\n\n"
+
 COMPANY_LABELS = {"didi": "DiDi", "uber": "Uber", "rappi": "Rappi"}
+
+# ---- The longer view ---------------------------------------------------------------------------------
+# The news covers a few days; judgment needs decades. This briefing gives the agent the industry's history,
+# Mexico's macroeconomic setting and precedents from other markets, so it can place this period's news in a
+# longer arc. It is background knowledge, not news: the agent cites it as "(background)", never with [S] ids.
+# Edit it as things change; keep figures you can source, and the rest qualitative.
+
+BACKGROUND_BRIEFING = """
+Compiled from public knowledge as of early 2026. Check a figure before quoting it to leadership.
+
+The industry's arc (delivery and ride-hailing in Latin America)
+- 2015-2021, the subsidy era: Rappi (founded in Bogota in 2015) and Uber Eats entered Mexico in 2016; DiDi
+  entered with ride-hailing in 2018 and DiDi Food in 2019, buying share with discounts. SoftBank put about US$1bn
+  into Rappi in 2019. The pandemic (2020-21) pulled forward years of adoption, on cheap capital.
+- 2022 onward, the profitability turn: higher interest rates ended cheap funding. Platforms cut subsidies and
+  staff and pruned markets and products. DiDi delisted from the NYSE in 2022 after China's cybersecurity review
+  and leaned on international markets, Mexico and Brazil first. Uber posted its first full year of operating
+  profit in 2023, and its pitch became cash flow, membership (Uber One) and advertising.
+- 2024-2025, consolidation and new entrants: Prosus agreed to buy Just Eat Takeaway and DoorDash agreed to buy
+  Deliveroo (2025); a regulator blocked Uber's purchase of Foodpanda Taiwan. In Brazil, DiDi relaunched 99Food
+  and Meituan announced its Keeta brand to challenge iFood: a new subsidy war in Latin America's largest market.
+- Regulation as the next phase: Spain's "Ley Rider" (2021) presumed couriers were employees, and Deliveroo left
+  Spain; the EU adopted a Platform Work Directive (2024). Chile passed a law for app-based transport ("Ley Uber").
+  Mexico reformed its Federal Labour Law for digital platform workers (published December 2024, in force in
+  mid-2025 with an IMSS pilot): a courier or driver whose net monthly platform income reaches at least one monthly
+  minimum wage is treated as an employee for social security; below it, as independent.
+
+Mexico's macroeconomic setting (structural, slow-moving)
+- Monetary policy: Banxico has been cutting rates since March 2024, from a peak of 11.25%, as inflation came back
+  towards its 3% (plus or minus 1 point) target. Lower rates ease funding for platforms and consumer credit.
+- Wages: the minimum wage roughly tripled in nominal terms between 2018 and 2025 (to about 279 pesos a day in the
+  general zone in 2025). It sets the IMSS threshold for platform workers, so each raise moves who counts as an employee.
+- Labour market: over half of employment is informal. App work is a cushion for people without formal jobs, so
+  courier and driver supply rises when the economy weakens, and falls when formal hiring is strong.
+- Growth and trade: growth was weak in 2025; US tariffs and the USMCA joint review (due 2026) weigh on investment
+  and on nearshoring hopes. The peso was very strong in 2023-24 and has been more volatile since mid-2024.
+- Financial inclusion: cash still dominates and a large share of adults has no formal credit. That is why
+  delivery and ride apps push cards, credit and wallets (DiDi Card, RappiCard) against Mercado Pago, Nu and banks:
+  an app with frequent, data-rich use can underwrite customers banks cannot.
+- Events: Mexico co-hosts the 2026 FIFA World Cup (June-July 2026), a peak for rides and delivery in host cities.
+
+How the business works (frameworks to reason with)
+- Delivery unit economics per order: order value x take rate (restaurant commission, typically 15-30%, plus
+  delivery and service fees) minus courier pay, subsidies, payments and support. The levers are density
+  (orders per courier hour), batching, advertising income, memberships, and larger baskets from grocery.
+- Courier time is the largest variable cost: anything that raises its cost (social security, minimum earnings)
+  or its productivity (batching, routing, robots and drones in the long run) moves the whole P&L.
+- Network effects are local (city by city) and everyone multi-homes: couriers, restaurants and customers use
+  several apps. So leadership is contestable, subsidy wars recur, and the winner is usually whoever can fund
+  them longest, not whoever starts them.
+- Quick commerce (Rappi Turbo, dark stores) raises frequency and basket size but carries fixed store costs:
+  it works only at high density.
+- Precedents worth testing against: Uber Eats stopped restaurant delivery in Brazil in 2022 against iFood's
+  dominance, so a strong local leader can push a global player out; heavy regulation (Spain) led a platform to
+  exit rather than adapt; and consolidation tends to follow the end of cheap capital.
+""".strip()
 
 # ---- Prompts -------------------------------------------------------------------------------------
 # Kept free of dates and other run-specific text so providers can cache them.
@@ -67,6 +129,15 @@ How to think:
   a question the news cannot answer.
 - Challenge the obvious reading, including your team's brief: what would a sceptical investor, or a rival's
   strategy team, say?
+- Take the long view, as an industry and macroeconomics expert would. The news covers a few days; your judgment
+  should cover years. Place each move in the industry's arc (the subsidy era, the profitability turn,
+  consolidation, regulation) and ask what is cyclical and what is structural.
+- Trace the macro transmission: how interest rates, inflation and the minimum wage, the peso, informality,
+  US trade policy and access to credit reach demand, courier supply, merchants and each platform's funding.
+- Reason from precedents and base rates: what happened when a similar move was tried in Brazil, Colombia,
+  Spain, the US or China, and how often it worked. Say when Mexico differs, and why.
+- Use the 12-month timeline, when you get one, to tell a trend from a one-off: is this week's story new, or the
+  latest step of something that has been building all year?
 - Commit to a view. Give an answer and a confidence (high, medium or low) instead of hedging everything,
   and say which evidence would change your mind.
 
@@ -74,9 +145,12 @@ Rules on evidence:
 - Keep facts and judgments apart. A fact comes from the material and ends with the id(s) of its items,
   e.g. [S3][S12]. A judgment (an inference, a hypothesis, a forecast) starts with "Inference:", "Hypothesis:"
   or "Our view:", and still ends with the ids of the stories it builds on.
-- Never invent numbers, dates, quotes or events. You may use general background knowledge (for example about
-  Mexico's economy, consumer credit, the reform for platform workers, or these companies' history), but mark it
-  "(background, not from the digest)" and keep it qualitative unless you are certain of a figure.
+- Never invent numbers, dates, quotes or events. Three kinds of evidence, kept apart:
+  1. News from the material: ends with its ids, e.g. [S3][S12]. Timeline items are news too, with their own ids.
+  2. Background (history, macroeconomics, precedents, how the business works): from the background briefing or
+     your own expert knowledge. Mark it "(background)". Use figures only from the briefing or when you are
+     certain of them, with their year; otherwise keep it qualitative.
+  3. Judgment: an inference, hypothesis or forecast, labelled as below.
 - Cite only ids that appear in the material. Write every id in its own brackets, e.g. [S4][S9][S40], never
   grouped as [S4, S9, S40]. Do not write URLs, a list of sources or a signature: links are added automatically.
 - Translate Spanish headlines into English. Many items are headlines only (no article text): don't infer
@@ -110,10 +184,14 @@ DEFAULT_QUESTIONS = [
     "What would have to be true for the leader in Mexican delivery to lose that position within two years, "
     "and do any of these stories make it more likely?",
     "Where are regulators (federal, state, city) pushing hardest, and which platform's business model is most exposed if they win?",
+    "Where in the industry's cycle is Mexican delivery now (subsidy war, profitability, consolidation, regulation), and what "
+    "did the same phase lead to in Brazil, Spain or the US?",
+    "How do Mexico's macro trends for the next 12-18 months (rates, minimum wage, the peso, informality, US trade) change "
+    "demand, courier supply and each platform's room to subsidise?",
 ]
 
 # Headings the final brief must contain (lower case): the review step and the notebook's scoring check them.
-ANALYST_SECTIONS = ["bottom line", "what happened", "key questions", "head to head", "contrarian view",
+ANALYST_SECTIONS = ["bottom line", "what happened", "longer view", "key questions", "head to head", "contrarian view",
                     "next moves", "recommended actions", "signals to watch"]
 
 PLAN_INSTRUCTIONS = """
@@ -147,31 +225,41 @@ Using your plan and the evidence, write the analyst brief in Markdown with these
 2. **What happened**: the 8-15 developments that matter most, as facts, grouped under Market and regulation,
    DiDi, Uber and Rappi (include the promotions that reveal a strategy). Give each one line on why it matters.
    Skip the noise: this section is the evidence, not the analysis.
-3. **Key questions**: the questions in your plan. For each one write:
+3. **The longer view**: what this period means against the industry's history and Mexico's economy.
+   - **Where we are in the cycle**: subsidy war, profitability, consolidation or regulation, and which of this
+     period's stories are structural shifts rather than noise. Use the 12-month timeline to show what has been
+     building, with its ids.
+   - **Macro forces, next 12-18 months**: the 3-4 macro trends that matter most for delivery in Mexico, and the
+     channel through which each one reaches demand, courier supply, merchants and platform funding.
+   - **Precedents**: 2-3 cases from other markets or earlier years that resemble what is happening now, what
+     happened next there, and whether Mexico is likely to follow (and why or why not).
+4. **Key questions**: the questions in your plan. For each one write:
    - **Question**
    - **Evidence**: the facts that bear on it, cited
    - **Reasoning**: how the evidence connects, including second-order effects
    - **Answer**: your view, with a confidence (high, medium or low)
    - **What would change our mind**: the evidence that would prove the answer wrong
-4. **Head to head**: for pricing and promotions, drivers and couriers, delivery, fintech, and safety and
+5. **Head to head**: for pricing and promotions, drivers and couriers, delivery, fintech, and safety and
    reputation, say who looks ahead, *why* (the mechanism, not just the headline) and how durable that lead is.
    Say "unclear" when the material doesn't settle it.
-5. **Contrarian view**: the strongest case against your own bottom line, and against your team's brief where you
+6. **Contrarian view**: the strongest case against your own bottom line, and against your team's brief where you
    disagree with it. Then the blind spots: what this news doesn't tell us, which company is suspiciously quiet,
    and what data would settle the open questions.
-6. **Next moves by platform**: for DiDi, Uber and Rappi, a hypothesis of their most likely next move in Mexico in
-   the next 3-6 months, given these stories and Mexico's macroeconomic trends (consumer spending and inflation,
-   interest rates and access to credit, the peso, employment and informality, labour and tax regulation).
+7. **Next moves by platform**: for DiDi, Uber and Rappi, a hypothesis of their most likely next move in Mexico in
+   the next 3-6 months, and where you expect each to stand in 12-18 months, given these stories, the 12-month
+   timeline, Mexico's macroeconomic trends (consumer spending and inflation, interest rates and access to credit,
+   the peso, employment and informality, labour and tax regulation) and the precedents above.
    For each: the hypothesis, the stories and trends behind it, a probability (high, medium or low), and the early
    signal that would confirm it.
-7. **Recommended actions**: 3-5 concrete moves for a delivery company competing in Mexico. For each: the move,
+8. **Recommended actions**: 3-5 concrete moves for a delivery company competing in Mexico. For each: the move,
    the stories and reasoning behind it, the trade-off (what it costs or risks), and how we would know within
    90 days whether it is working.
-8. **Signals to watch**: leading indicators to follow, each with the threshold or event that should trigger action.
+9. **Signals to watch**: leading indicators to follow, each with the threshold or event that should trigger action.
 
 Facts end with the ids of their items, and judgments are labelled and cite what they build on, for example:
 - Hidalgo's prosecutor is investigating Uber and DiDi for operating without authorisation. [S2][S7]
 - Inference: state-level enforcement is becoming the main regulatory risk, ahead of federal reform. [S2][S7][S15]
+- Banxico's rate cuts since 2024 lower the cost of funding a subsidy war (background).
 """
 
 REVISE_INSTRUCTIONS = """
@@ -263,10 +351,14 @@ class AnalystAgent:
                     that have none (e.g. uber_scraper.add_article_contents)
     max_revisions   model calls allowed to fix problems the review finds (0 = report them only)
     log             function(str) for progress messages (default print; pass None for silence)
+    background      the long-view briefing (history, macroeconomics, precedents; default BACKGROUND_BRIEFING;
+                    "" to leave it out)
+    timeline        optional text: older headlines (e.g. the last 12 months), one per line with their [S] ids,
+                    which must also be in `refs` so the agent can cite them
     """
 
     def __init__(self, llm: LLM, questions=None, n_questions=6, max_stories=25, chars_per_story=1_500,
-                 fetch_content=None, max_revisions=1, log=print):
+                 fetch_content=None, max_revisions=1, log=print, background=BACKGROUND_BRIEFING, timeline=""):
         self.llm = llm
         self.questions = list(questions or DEFAULT_QUESTIONS)
         self.n_questions = n_questions
@@ -275,6 +367,18 @@ class AnalystAgent:
         self.fetch_content = fetch_content
         self.max_revisions = max_revisions
         self.log = log or (lambda msg: None)
+        self.background = background or ""
+        self.timeline = timeline or ""
+
+    def longer_view(self):
+        """The background briefing and the timeline, as prompt sections ("" when neither is set)."""
+        parts = []
+        if self.background:
+            parts.append(f"## Background briefing: the longer view (cite as \"(background)\", not with ids)\n\n{self.background}")
+        if self.timeline:
+            parts.append("## Timeline: the last 12 months of headlines, before this period (cite with their ids)\n\n"
+                         + self.timeline)
+        return "".join(f"{p}\n\n" for p in parts)
 
     # -- one model call, timed and logged --
     def _call(self, steps, name, system, user, note=""):
@@ -286,11 +390,19 @@ class AnalystAgent:
                  + (f"  {note}" if note else ""))
         return text
 
+    # -- the material every call starts with: identical in plan and write, so Claude caches it --
+    def shared_material(self, context, brief, headlines):
+        return (context
+                + f"## The brief your team wrote\n\n{brief}\n\n"
+                + f"## Every news item (headlines; you may cite any of them)\n\n{headlines}\n\n"
+                + self.longer_view()
+                + CACHE_BREAK)
+
     # -- step 1: plan --
-    def plan(self, brief, headlines, steps):
+    def plan(self, shared, steps):
         questions = "\n".join(f"{n}. {q}" for n, q in enumerate(self.questions, 1))
         per_question = max(2, self.max_stories // max(self.n_questions, 1))
-        user = (f"## The brief your team wrote\n\n{brief}\n\n## Every news item (headlines)\n\n{headlines}\n\n"
+        user = (shared
                 + PLAN_INSTRUCTIONS.format(n_questions=self.n_questions, per_question=per_question, questions=questions))
         raw = self._call(steps, "plan", ANALYST_SYSTEM_PROMPT, user)
         try:
@@ -353,18 +465,23 @@ class AnalystAgent:
         """
         today = today or date.today()
         steps = []
-        headlines = "\n".join(headline(i, item) for i, item in refs.items())
+        in_timeline = set(re.findall(r"\[(S\d+)\]", self.timeline))
+        headlines = "\n".join(headline(i, item) for i, item in refs.items() if i not in in_timeline)
         context = (f"Today is {today:%Y-%m-%d}. The material covers the last {max_age_days} days of news on "
-                   "DiDi, Uber and Rappi, plus Rappi's promotions in force.\n\n")
+                   "DiDi, Uber and Rappi, plus Rappi's promotions in force"
+                   + (", a 12-month timeline of older headlines" if self.timeline else "")
+                   + (" and a background briefing on the industry's history and Mexico's economy" if self.background else "")
+                   + ". Read this period's news against that longer view.\n\n")
 
-        plan = self.plan(brief, headlines, steps)
+        # The brief, the headlines and the longer view come first in both calls and are cached after the plan:
+        # the write call then pays a tenth of the price for them. Only the plan and the evidence are new.
+        shared = self.shared_material(context, brief, headlines)
+        plan = self.plan(shared, steps)
         ids, evidence = self.research(plan, brief, refs, steps)
 
-        user = (context
-                + f"## The brief your team wrote\n\n{brief}\n\n"
+        user = (shared
                 + f"## Your plan\n\n{json.dumps(plan, indent=2, ensure_ascii=False)}\n\n"
                 + f"## Evidence: the stories you chose, in full\n\n{evidence}\n\n"
-                + f"## Every news item (headlines; you may cite any of them)\n\n{headlines}\n\n"
                 + WRITE_INSTRUCTIONS)
         text = split_grouped_ids(self._call(steps, "write", ANALYST_SYSTEM_PROMPT, user))
 

@@ -6,7 +6,7 @@ Jupyter, the way llm_osint runs: plain modules plus a small command-line script 
 
     collect_all()      7a  collect the news for the three companies, plus Rappi's promotions
     consolidate()      7a  one de-duplicated list, newest first
-    research_step()    7f  follow-up searches and articles read by the fast model (research.py)
+    research_step()    7f  follow-up searches, the claims ledger, original reports vs copies, contradictions
     prepare_inputs()   7b  the numbered digests ([S1], [S2], ...) each model gets
     compare()          7d  every chosen model writes a brief, in parallel
     results_table()    7e  one row per model: cost, citations, stories per company
@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -37,11 +38,13 @@ import requests
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field
 
+import embeddings  # multilingual sentence embeddings: same story, same claim, in other words
 import market_scraper  # one collector for Uber, DiDi and Rappi
 import research  # the research step: deep-dive searches and article reading (7f)
-from analyst_agent import ANALYST_SECTIONS, DEFAULT_QUESTIONS, AnalystAgent
-from market_scraper import (DEFAULT_DB, LABELS, PromoItem, add_article_contents, company_names, deduplicate,
-                            find_repeats, group_of, link_citations)
+from analyst_agent import ANALYST_SECTIONS, BACKGROUND_BRIEFING, CACHE_BREAK, DEFAULT_QUESTIONS, AnalystAgent, headline
+from market_scraper import (DEFAULT_DB, LABELS, PromoItem, _conflict_lines, add_article_contents, company_names,
+                            country_label, deduplicate, find_repeats, format_claim, group_of, link_citations,
+                            story_label)
 
 HERE = Path(__file__).resolve().parent
 BRIEFS_DIR = HERE / "briefs"
@@ -76,6 +79,14 @@ class Config:
     max_per_source: int | dict | None = None  # None: keep every story from each source (or an int, or {company: N})
     only_new: bool = False              # True: brief only on stories not seen in earlier runs
     compact_items: int = 50             # headlines given to local models (their context window is small)
+    # Digest trimming (full digest only; see trim_digest_items). Headlines outside Mexico that no model read are
+    # most of the digest's tokens and are rarely cited: keep the most relevant few per group.
+    foreign_headlines_per_group: int | None = 15  # None = keep them all
+    merge_similar_headlines: bool = True  # fold near-identical unread headlines into one line ("+2 similar")
+    foreign_claims_per_item: int | None = 5  # claims shown per article read from outside Mexico (None = all)
+    use_embeddings: bool = True         # a multilingual model (embeddings.py) spots reworded headlines and repeated
+                                        # claims, and spreads the articles read over different stories. False, or
+                                        # sentence-transformers not installed: word overlap only
     structured: bool = False            # True: models return JSON (schema in section 6), also saved as .json
     include_promos: bool = True         # add every Rappi promotion in force (its terms, one line each)
     promo_countries: tuple[str, ...] | None = ("MX",)  # promos.rappi.com pages to read, or None for all
@@ -87,7 +98,7 @@ class Config:
     # --- Research step (ideas from llm_osint, see research.py) ---
     fast_model: str = "Gemini 3.1 Flash-Lite"  # cheap model that plans searches and reads articles
     deep_dive_queries: int = 6          # follow-up searches after the first collection (0 = off)
-    deep_dive_rounds: int = 1           # rounds of follow-up searches; each sees what the last one found
+    deep_dive_rounds: int = 2           # round 1 plans from the headlines; rounds 2+ search identifiers from the articles
     deep_dive_per_query: int = 8        # most stories kept from each follow-up search, per company
     read_articles: bool = True          # True: the fast model reads each article; False: raw page text
     max_articles: int = 40              # most articles read, the most relevant first
@@ -99,6 +110,9 @@ class Config:
     analyst_models: list[str] = field(default_factory=list)
     analyst_on: str | None = None       # label of the brief to build on; None = best scored brief
     analyst_questions: list[str] = field(default_factory=lambda: list(DEFAULT_QUESTIONS))
+    analyst_timeline_days: int = 365    # older headlines the analyst sees, as a timeline (0 = off)
+    analyst_timeline_items: int = 90    # most timeline headlines (a few per month, the most relevant)
+    analyst_background: bool = True     # give the analyst the long-view briefing (analyst_agent.BACKGROUND_BRIEFING)
 
     # --- Output ---
     save: bool = True
@@ -119,6 +133,8 @@ class ModelSpec:
     price_out: float | None = None  # USD per 1M output tokens
     digest: str = "full"          # "full" (with article text) or "compact" (top headlines only)
     num_ctx: int = 16384          # ollama only: context window to request
+    effort: str | None = None     # anthropic only: low | medium | high | xhigh | max (None = the model's default).
+                                  # Sets how much the model thinks; hidden thinking is billed as output tokens
 
 
 # Prices: USD per 1M tokens, standard (uncached) rates, given as (input, output).
@@ -131,8 +147,10 @@ MODELS: list[ModelSpec] = [
     # --- Paid APIs ---------------------------------------------------------
     ModelSpec("GPT-4.1 mini", "openai", "gpt-4.1-mini", 0.40, 1.60),        # mid-range, no reasoning. ~$0.03 a brief
     ModelSpec("GPT-5.4 mini", "openai", "gpt-5.4-mini"),                    # reasoning model; no price set
-    ModelSpec("Claude Opus 5.5", "anthropic", "claude-opus-5-5", 4.00, 20.00),    # the expensive one. ~$0.32 a brief
-    ModelSpec("Claude Sonnet 5.5", "anthropic", "claude-sonnet-5-5", 2.00, 10.00),  # half of Opus. ~$0.16 a brief
+    # Effort is set explicitly: Sonnet defaults to "high", where ~70% of a brief's output tokens were hidden
+    # thinking (16 Dec run). Opus already defaults to "medium"; written out so a model change can't raise it.
+    ModelSpec("Claude Opus 5.5", "anthropic", "claude-opus-5-5", 4.00, 20.00, effort="medium"),    # the expensive one. ~$0.32 a brief
+    ModelSpec("Claude Sonnet 5.5", "anthropic", "claude-sonnet-5-5", 2.00, 10.00, effort="medium"),  # half of Opus. ~$0.16 a brief
     # Rises to $0.50/$2.50 only past 100K input tokens in one request; the digest is ~35K. ~$0.008 a brief
     ModelSpec("Claude Haiku 5.5", "anthropic", "claude-haiku-5-5", 0.10, 0.50),
     ModelSpec("Gemini 3.1 Flash-Lite", "gemini", "gemini-3.1-flash-lite"),  # no price set: add it to count its cost
@@ -152,6 +170,12 @@ OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 # Claude models that support server-side refusal fallback (re-runs a declined
 # request on another Claude model inside the same call).
 CLAUDE_FALLBACK_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5"}
+
+# Claude prompt caching: tokens read from and written to the cache, per model label, added up over the run.
+# A cache read costs 0.1x the input price, a cache write 1.25x (5-minute cache).
+CACHE_READ_PRICE, CACHE_WRITE_PRICE = 0.1, 1.25
+CACHE_TOKENS: dict[str, dict[str, int]] = {}
+_cache_lock = threading.Lock()
 
 _clients = {}
 
@@ -239,16 +263,29 @@ def _call_openai_compatible(spec, system, user, schema=None):
 
 def _call_anthropic(spec, system, user, schema=None):
     client = _anthropic_client()
+    # A prompt with CACHE_BREAK (the analyst agent) is sent as two blocks: the first, shared with the agent's
+    # other calls, is cached, so the next call reads it at a tenth of the input price.
+    if CACHE_BREAK in user:
+        shared, own = user.split(CACHE_BREAK, 1)
+        content = [{"type": "text", "text": shared, "cache_control": {"type": "ephemeral"}},
+                   {"type": "text", "text": own}]
+    else:
+        content = user
     kwargs = dict(
         model=spec.model,
         # Room for the hidden thinking AND the answer: on current Claude models thinking counts
         # toward max_tokens, and long outputs (the analyst agent) overflowed 16k.
         max_tokens=64000,
         system=system,
-        messages=[{"role": "user", "content": user}],
+        messages=[{"role": "user", "content": content}],
     )
+    output_config = {}
     if schema:
-        kwargs["output_config"] = {"format": {"type": "json_schema", "schema": schema}}
+        output_config["format"] = {"type": "json_schema", "schema": schema}
+    if spec.effort:
+        output_config["effort"] = spec.effort
+    if output_config:
+        kwargs["output_config"] = output_config
     # Streaming: the SDK needs it for a max_tokens this large (a plain request could time out).
     # get_final_message() waits for the end and returns the same object create() would.
     if spec.model in CLAUDE_FALLBACK_MODELS:
@@ -263,7 +300,16 @@ def _call_anthropic(spec, system, user, schema=None):
     if response.stop_reason == "max_tokens":
         raise RuntimeError(f"Output hit max_tokens ({kwargs['max_tokens']:,}) before the brief was finished")
     text = "".join(block.text for block in response.content if getattr(block, "type", "") == "text")
-    return text, response.usage.input_tokens, response.usage.output_tokens
+    usage = response.usage
+    read = getattr(usage, "cache_read_input_tokens", 0) or 0
+    write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+    with _cache_lock:
+        totals = CACHE_TOKENS.setdefault(spec.label, {"read": 0, "write": 0})
+        totals["read"] += read
+        totals["write"] += write
+    # usage.input_tokens counts only the uncached part: report every input token, as other providers do.
+    # cost_of() prices the cached share from CACHE_TOKENS.
+    return text, usage.input_tokens + read + write, usage.output_tokens
 
 
 def ollama_models():
@@ -321,7 +367,16 @@ _CALLERS = {
 
 def call_model(spec, system, user, schema=None):
     """One call to any provider: (text, input_tokens, output_tokens)."""
+    if spec.provider != "anthropic":  # only Claude uses the cache marker
+        user = user.replace(CACHE_BREAK, "\n\n")
     return _CALLERS[spec.provider](spec, system, user, schema=schema)
+
+
+def cache_snapshot(spec):
+    """(read, write) cache tokens of this model so far: diff two snapshots to get one step's share."""
+    with _cache_lock:
+        totals = CACHE_TOKENS.get(spec.label, {})
+        return totals.get("read", 0), totals.get("write", 0)
 
 
 def retrying_ask(spec, retries):
@@ -355,11 +410,17 @@ def check_model(spec, local=None):
     return False, f"{key} missing in .env"
 
 
-def cost_of(spec, tokens_in, tokens_out):
-    """USD for a call, or None when the model has no price in MODELS."""
+def cost_of(spec, tokens_in, tokens_out, cache_read=0, cache_write=0):
+    """
+    USD for a call, or None when the model has no price in MODELS.
+    tokens_in counts every input token; cache_read and cache_write are the parts of it served from or
+    written to Claude's prompt cache, priced at CACHE_READ_PRICE and CACHE_WRITE_PRICE times the input price.
+    """
     if spec.price_in is None or spec.price_out is None:
         return None
-    return (tokens_in * spec.price_in + tokens_out * spec.price_out) / 1e6
+    uncached = tokens_in - cache_read - cache_write
+    weighted_in = uncached + cache_read * CACHE_READ_PRICE + cache_write * CACHE_WRITE_PRICE
+    return (weighted_in * spec.price_in + tokens_out * spec.price_out) / 1e6
 
 
 def research_estimate(cfg: Config, spec=None):
@@ -403,39 +464,62 @@ You receive one consolidated digest of recent news about the three leading deliv
 Mexico: DiDi (ride-hailing, DiDi Food, DiDi Card), Uber (ride-hailing, Uber Eats) and Rappi (delivery, Turbo
 quick commerce, RappiCard), plus Rappi's own promotion terms.
 Items are grouped: stories naming more than one of the three companies first ("Industry"), then DiDi, Uber,
-Rappi and Rappi's promotions. Each item has an id like [S12], publisher, date, market, the companies it concerns,
-topic tags, and how many other sources carried the same story. Items marked NEW were not seen in earlier runs.
+Rappi and Rappi's promotions. Each item has an id like [S12], publisher, date, country, the companies it concerns,
+and topic tags. Items marked NEW were not seen in earlier runs.
+The focus is FOOD DELIVERY: DiDi Food, Uber Eats and Rappi (including Turbo and grocery), restaurants and merchants,
+couriers, delivery fees and commissions, and the technology that runs and optimises delivery.
 Write a concise consolidated market-intelligence brief in English, in Markdown, for the company's leadership.
 Rules:
 - Use only facts in the provided material; do not invent numbers, dates or events.
 - End each point with the id(s) of the items it comes from, e.g. [S3][S12]. Do not write URLs,
   a list of sources or a signature: links are added automatically.
+- Cite at most 3 ids per point: the primary sources. Prefer, in order, the official source or the party
+  itself (government, court, the company's own announcement), the original report over its copies (never
+  two outlets of one original report), and the outlet that broke the story. Many outlets carrying a story
+  is reach, not evidence: don't list them all.
 - Write every id in its own brackets, e.g. [S4][S9][S40], never grouped as [S4, S9, S40].
 - Translate Spanish headlines into English.
 - Many items are headlines only (no article text): report them as headlines, and don't infer details they don't state.
 - Ignore items that are not really about these companies (passing mentions, people or places named Didi,
   unrelated crime stories, stock-option listings), and merge items that describe the same story.
-- The market tag is the Google News edition that found an item, not where the story happened: decide the
-  country from the content, and keep Mexico apart from other markets.
-- Under some items you get a list of facts another model extracted from the full article: treat them as the
-  article's content. Items from deepdive_* sources come from follow-up searches on the main stories.
-- Stories carried by many sources or marked NEW deserve more weight.
+- A country written with a question mark, e.g. "MX?", is unverified: it only says which Google News edition's
+  search found the story, not where it happens. Treat it as Mexican only if its text shows it is about Mexico;
+  stories marked CO, CR, CL, US, ... are not Mexican, even when written in Spanish. Keep Mexico apart.
+- Under some items you get the claims another model extracted from the full article, each with WHO makes it
+  ("Uber (company) says: ...", "IMSS (government) says: ..."). Keep the attribution: write "Rappi says...",
+  "DiDi expects..." for a company's own claims, projections and figures, never as plain fact. State something as
+  plain fact only when two or more independent sources report it (different original reports, not copies).
+  "based on: press release (Uber)" means the article only relays that company's announcement.
+- "story K3: 4 outlets, 1 original report" means the other outlets copy one text: that is one source, not four.
+  An item marked COPY of [S5] is not an independent source. Weigh stories by original reports, not by outlets.
+  "Same headline in N other outlets" (on stories not read) is reach, not confirmation.
+- A claim ending "(also reported in [S9])" was found in those other articles too, so it is listed once; it counts as
+  confirmed only if those are independent reports, not copies. "N more claims listed under [S3]" on an item means
+  its article repeats claims already listed there.
+- Items from deepdive_* sources come from follow-up searches on the main stories.
+- Stories with several original reports, or marked NEW, deserve more weight.
 - Items from Uber's newsroom and blog, and Rappi's promotion terms (publisher "Rappi (T&C)"), are the companies'
   own announcements: say so. A T&C item's first line gives the validity window ("Vigencia"), the benefit, coupon
   codes ("Cupón"), the brand that funds the offer ("Aliado"), the target users ("Para") and caps ("Tope").
 - When comparing the companies, rely only on what the material shows: say "unclear" rather than guess who leads.
 - Recommended actions must follow from specific stories; avoid generic advice such as "monitor the situation".
 - This brief replaces three single-company briefs, so it must be as complete as they are. Give the DiDi, Uber
-  and Rappi sections the detail of a standalone brief (usually 8-15 bullets each when the material allows),
+  and Rappi sections the detail of a standalone brief (usually 5-8 bullets each when the material allows),
   and don't drop a significant story because another company has more news. Report an Industry story once,
   under Market and regulation, rather than repeating it in each company's section.
 - Report each story once, in the section where it fits best; only the executive summary may repeat it.
-  Head to head, Implications, Recommended actions and Signals to watch add analysis: they may refer back to a
-  story in a few words, with its id, but must not restate its facts.
+  Every food delivery story goes under Food delivery, not under the company sections.
+  Head to head, Implications, Possible explanations, Outstanding questions, Recommended actions and Signals to
+  watch add analysis: they may refer back to a story in a few words, with its id, but must not restate its facts.
+- Possible explanations are your hypotheses, for the outstanding questions or for what the news means: word them
+  as hypotheses ("may", "one explanation is") and cite what they rest on.
+- Outstanding questions are what the sources leave open. When the material ends with "Outstanding questions:
+  figures and dates that disagree", put each one there with both sides and who says each. Never pick one figure,
+  and don't state a disputed figure as fact anywhere in the brief.
 """.strip()
 
-SECTIONS = ["executive summary", "market and regulation", "didi", "uber", "rappi", "head to head",
-            "implications", "recommended actions", "signals to watch"]
+SECTIONS = ["executive summary", "food delivery", "market and regulation", "didi", "uber", "rappi", "head to head",
+            "implications", "possible explanations", "outstanding questions", "recommended actions", "signals to watch"]
 
 
 def user_prompt(digest, max_age_days=14, today=None):
@@ -445,17 +529,33 @@ def user_prompt(digest, max_age_days=14, today=None):
 {digest}
 
 Write the brief with these sections:
-1. **Executive summary**: 3-5 bullets on what matters most for the delivery and mobility market in Mexico.
-2. **Market and regulation**: developments that hit every platform in Mexico (labour and tax reform, IMSS,
+1. **Executive summary**: 3-5 bullets on what matters most for the delivery and mobility market in Mexico,
+   food delivery first.
+2. **Food delivery**: the brief's focus, and its longest section. Every story about DiDi Food, Uber Eats and
+   Rappi (including Turbo and grocery), restaurants and merchants, couriers' delivery work, delivery fees and
+   commissions, and other delivery players. Three subsections: Mexico, Other markets, and Technology and
+   optimisation (dispatch and order batching, routing and delivery times, AI in ordering and support, delivery
+   robots, drones and autonomous delivery, and what they mean for cost per order and speed). Skip an empty one.
+   Name the company in each bullet. Items tagged food_delivery or delivery_tech are a good starting point,
+   but check the text.
+3. **Market and regulation**: developments that hit every platform in Mexico (labour and tax reform, IMSS,
    state enforcement, taxi conflicts). Say which companies each one exposes.
-3. **DiDi**: Mexico first, then the parent (DiDi Global) and other markets that matter for Mexico.
-4. **Uber**: Mexico first, then global moves that matter for Mexico.
-5. **Rappi**: Mexico first, including its promotions (benefit, who funds it, end date), then corporate news and other markets.
-6. **Head to head**: compare the three on pricing and promotions, drivers and couriers, delivery, fintech, and
+4. **DiDi** (rides, fintech and corporate; food delivery goes above): Mexico first, then the parent (DiDi Global) and other markets that matter for Mexico.
+5. **Uber** (rides, autonomous vehicles and corporate): Mexico first, then global moves that matter for Mexico.
+6. **Rappi** (promotions, fintech and corporate): Mexico first, including its promotions (benefit, who funds it,
+   end date), then corporate news and other markets.
+7. **Head to head**: compare the three on pricing and promotions, drivers and couriers, delivery, fintech, and
    safety and reputation. For each area say who looks ahead on this evidence, or "unclear".
-7. **Market implications**: threats and opportunities for delivery and mobility companies in Mexico.
-8. **Recommended actions**: concrete moves for a delivery company competing in Mexico, each tied to specific stories.
-9. **Signals to watch**: what to follow up on next.
+8. **Market implications**: threats and opportunities for delivery and mobility companies in Mexico.
+9. **Possible explanations**: hypotheses that could explain the outstanding questions or the main stories,
+   worded as hypotheses.
+10. **Outstanding questions**: figures and dates that disagree between sources (both sides, who says each),
+   and important claims that rest on a single party.
+11. **Recommended actions**: concrete moves for a delivery company competing in Mexico, each tied to specific stories.
+12. **Signals to watch**: what to follow up on next.
+
+Length: about 2,000 words in all, one or two sentences per bullet. Keep the most important stories and merge
+the rest into fewer bullets rather than listing every item: leadership reads this in ten minutes.
 
 Every bullet must end with the ids of the items it is based on, for example:
 - Hidalgo's prosecutor is investigating Uber and DiDi for operating without authorisation. [S2][S7]
@@ -476,6 +576,11 @@ class Point(BaseModel):
     sources: list[str] = Field(description='Ids of the news items it is based on, e.g. ["S3", "S12"]')
 
 
+class FoodDeliveryPoint(Point):
+    part: Literal["mexico", "other markets", "technology and optimisation"]
+    companies: list[Literal["didi", "uber", "rappi", "other"]] = Field(description="Whose delivery business it is about")
+
+
 class MarketPoint(Point):
     exposed: list[Literal["didi", "uber", "rappi"]] = Field(description="Companies this development affects")
 
@@ -492,7 +597,12 @@ class ComparisonPoint(Point):
 
 class Brief(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    executive_summary: list[Point] = Field(description="3-5 points on what matters most for the delivery and mobility market in Mexico")
+    executive_summary: list[Point] = Field(description="3-5 points on what matters most for the delivery and mobility market in Mexico, food delivery first")
+    food_delivery: list[FoodDeliveryPoint] = Field(description="The focus. DiDi Food, Uber Eats, Rappi (Turbo, grocery), "
+                                                            "restaurants and merchants, couriers, delivery fees and "
+                                                            "commissions, and delivery technology and optimisation "
+                                                            "(dispatch, batching, routing, delivery times, AI, robots, "
+                                                            "drones). Only here, not in the company sections")
     market_and_regulation: list[MarketPoint]
     didi: list[CompanyPoint]
     uber: list[CompanyPoint]
@@ -500,6 +610,10 @@ class Brief(BaseModel):
     head_to_head: list[ComparisonPoint]
     threats: list[Point] = Field(description="Threats for delivery and mobility companies in Mexico")
     opportunities: list[Point] = Field(description="Opportunities for delivery and mobility companies in Mexico")
+    possible_explanations: list[Point] = Field(description="Hypotheses that could explain the outstanding questions "
+                                                           "or the main stories, worded as hypotheses")
+    outstanding_questions: list[Point] = Field(description="Figures or dates that disagree between sources (both sides, "
+                                                           "with who says each), and key claims resting on one party")
     recommended_actions: list[Point] = Field(description="Concrete moves for a delivery company competing in Mexico, each tied to specific stories")
     signals_to_watch: list[Point] = Field(description="What to follow up on next")
 
@@ -598,32 +712,160 @@ def industry_table(items):
 # ---------------------------------------------------------------------------
 
 
-def build_consolidated_digest(items, with_content=True):
+def _country_short(item):
+    """The country as the digest shows it: "MX" when verified, "MX?" when only the search edition is known."""
+    if item.country_verified:
+        return item.country
+    return f"{item.edition}?" if item.edition else ""
+
+
+_TITLE_WORD_RE = re.compile(r"[a-z0-9]{4,}")
+_COMPANY_WORDS = {"didi", "uber", "rappi", "eats", "food", "indrive", "cabify"}
+
+
+def _title_words(item):
+    """Content words of a headline, without accents and company names, for spotting the same story."""
+    text = market_scraper._strip_accents(item.title or "").lower()
+    return set(_TITLE_WORD_RE.findall(text)) - _COMPANY_WORDS
+
+
+def _unread(item):
+    """A headline with nothing under it: no claims from the fast model and no page text."""
+    return not isinstance(item, PromoItem) and not item.claims and not item.content
+
+
+def trim_digest_items(items, foreign_per_group=15, merge_similar=True, threshold=0.6):
+    """
+    Fewer, denser lines for the full digest, without dropping anything a model read:
+      - unread headlines of one story in the same group fold into the most relevant one, which then says
+        "+N similar headlines": word overlap >= threshold, or, with embeddings, the same meaning in other words or
+        another language (embeddings.SAME_STORY, guarded by embeddings.compatible);
+      - unread headlines outside Mexico (verified foreign, or found only via a non-MX edition) are capped at
+        `foreign_per_group` per group, the most relevant first (food delivery scores highest in _priority).
+    Read articles, promotions and Mexican or MX-edition stories are always kept.
+    Returns (kept items, {url: number of similar headlines folded into it}).
+    """
+    ranked = sorted(items, key=_priority, reverse=True)
+    unread = [i for i in ranked if _unread(i)] if merge_similar else []
+    vectors = embeddings.embed([i.title for i in unread]) if unread else None
+    vector_of = {id(i): v for i, v in zip(unread, vectors)} if vectors is not None else {}
+    kept, similar, words_by_group, matchers, foreign = [], {}, {}, {}, {}
+    for item in ranked:
+        group = group_of(item)
+        if merge_similar and _unread(item):
+            words = _title_words(item)
+            match = next((k for k, w in words_by_group.get(group, [])
+                          if words and w and len(words & w) / len(words | w) >= threshold), None)
+            matcher = matchers.setdefault(group, embeddings.Matcher(embeddings.SAME_STORY))
+            if match is None and id(item) in vector_of:  # reworded or translated: the embeddings see it
+                match = matcher.find(vector_of[id(item)], item.title)
+            if match is not None:
+                similar[match.url] = similar.get(match.url, 0) + 1
+                continue
+            words_by_group.setdefault(group, []).append((item, words))
+            if id(item) in vector_of:
+                matcher.add(item, vector_of[id(item)], item.title)
+        if foreign_per_group is not None and _unread(item) and item.country != "MX":
+            if foreign.get(group, 0) >= foreign_per_group:
+                continue
+            foreign[group] = foreign.get(group, 0) + 1
+        kept.append(item)
+    order = {id(i): n for n, i in enumerate(items)}  # back to the collection order (newest first per group)
+    kept.sort(key=lambda i: order[id(i)])
+    return kept, similar
+
+
+def _claims_to_show(refs, ref_of, foreign_claims=None, merge_repeats=True):
+    """
+    The claims each read article shows in the digest: {ref: [(claim, [refs that also report it])]}, and
+    {ref: {earlier ref: n}} for the claims an article repeats from articles listed before it.
+    A COPY shows none (its original has them); an article from outside Mexico shows the first `foreign_claims`.
+    With embeddings, a claim stating the same fact as one already listed under another article, with the same
+    figures, is listed once and credited to both. Claims in an outstanding question are always listed.
+    """
+    shown = {}
+    for ref, item in refs.items():
+        if not item.claims:
+            continue
+        claims = [] if item.copy_of and item.copy_of in ref_of else item.claims
+        if foreign_claims is not None and item.country != "MX":
+            claims = claims[:foreign_claims]
+        shown[ref] = [(c, []) for c in claims]
+    repeated = {}
+    flat = [(ref, n, c) for ref, lst in shown.items() for n, (c, _) in enumerate(lst)
+            if c.get("claim") and not c.get("conflict")]
+    vectors = embeddings.embed([c["claim"] for _, _, c in flat]) if merge_repeats and flat else None
+    if vectors is None:
+        return shown, repeated
+    matcher, drop = embeddings.Matcher(embeddings.SAME_CLAIM, same_numbers=True), set()
+    for k, (ref, n, claim) in enumerate(flat):
+        match = matcher.find(vectors[k], claim["claim"], skip=lambda key: key[0] == ref)
+        if match is None:
+            matcher.add((ref, n), vectors[k], claim["claim"])
+            continue
+        home, home_n = match
+        shown[home][home_n][1].append(ref)
+        drop.add((ref, n))
+        repeated.setdefault(ref, {})
+        repeated[ref][home] = repeated[ref].get(home, 0) + 1
+    shown = {ref: [x for n, x in enumerate(lst) if (ref, n) not in drop] for ref, lst in shown.items()}
+    return shown, repeated
+
+
+def build_consolidated_digest(items, with_content=True, similar=None, foreign_claims=None, merge_repeats=True):
     """
     Same format as market_scraper.build_digest(), grouped by GROUPS and with the companies of each item.
-    Promotions always keep their one-line terms, even without article text.
+    Promotions always keep their one-line terms, even without article text. With content, an article the
+    fast model read shows its claims with who makes each, its story (outlets vs original reports) and
+    whether it copies another; the outstanding questions (figures that disagree) close the digest.
+    similar: {url: n} from trim_digest_items, shown as "+n similar headlines".
+    foreign_claims: most claims shown per article from outside Mexico, the first (most central) ones; a COPY
+    shows none, since its original carries the same claims. None = every claim.
+    merge_repeats: list a claim once when several articles state it (with embeddings; see _claims_to_show).
     Returns (markdown, refs) where refs maps "S12" -> Item.
     """
+    similar = similar or {}
     by_group = {g: [] for g in GROUPS}
     for item in items:
         by_group[group_of(item)].append(item)
 
-    refs, lines = {}, []
+    refs = {f"S{n}": item for n, item in enumerate((i for g in by_group.values() for i in g), 1)}
+    ref_of = {item.url: ref for ref, item in refs.items()}
+    outlet_of = {i.url: i.publisher or i.source for i in items}
+    shown, repeated = (_claims_to_show(refs, ref_of, foreign_claims, merge_repeats) if with_content else ({}, {}))
+    lines, refs_iter = [], iter(refs)
     for group, group_items in by_group.items():
         if not group_items:
             continue
         lines.append(f"## {GROUPS[group]}")
         for item in group_items:
-            ref = f"S{len(refs) + 1}"
-            refs[ref] = item
-            meta = ", ".join(m for m in [item.publisher or item.source, (item.published or "")[:10], item.country] if m)
+            ref = next(refs_iter)
+            meta = ", ".join(m for m in [item.publisher or item.source, (item.published or "")[:10], _country_short(item)] if m)
             tags = [f"companies: {company_names(item)}"]
             if item.topics:
                 tags.append("topics: " + ", ".join(item.topics))
-            if item.also_in:
-                tags.append(f"also in {len(item.also_in)} other sources")
+            if with_content and item.cluster and item.outlets > 1:  # one outlet: nothing to say
+                tags.append(story_label(item))
+            elif item.also_in_publishers:
+                tags.append(f"same headline in {len(item.also_in_publishers)} other outlet(s), "
+                            "likely copies: not independent confirmation")
+            if with_content and item.copy_of:
+                original = ref_of.get(item.copy_of)
+                source = f"[{original}]" if original else outlet_of.get(item.copy_of, "another outlet")
+                tags.append(f"COPY of {source} ({item.copy_similarity:.0%} same text): not an independent source")
+            if similar.get(item.url):
+                tags.append(f"+{similar[item.url]} similar headlines")
+            if with_content and item.basis:
+                tags.append(f"based on: {item.basis}")
+            for home, n in repeated.get(ref, {}).items():
+                tags.append(f"{n} more claim{'s' if n > 1 else ''} listed under [{home}]")
             new = "NEW " if item.is_new else ""
             lines.append(f"- [{ref}] {new}{item.title} ({meta}) | {' | '.join(tags)}")
+            if with_content and item.claims:
+                for claim, also in shown.get(ref, []):
+                    lines.append(f"  - {format_claim(claim, item)}"
+                                 + (f" (also reported in {''.join(f'[{r}]' for r in also)})" if also else ""))
+                continue
             if with_content:
                 body = item.content or item.summary
             else:  # headlines only, except promotions, whose one-line terms are the story
@@ -631,30 +873,41 @@ def build_consolidated_digest(items, with_content=True):
             if body:
                 lines.append(f"  {body}".replace("\n", " ")[:2_000])
         lines.append("")
+    if with_content:
+        lines.extend(_conflict_lines(refs))
     return "\n".join(lines), refs
 
 
 def _priority(item):
-    """Score used to pick the headlines for the compact digest and the articles to read."""
+    """
+    Score used to pick the headlines for the compact digest and the articles to read.
+    Food delivery (DiDi Food, Uber Eats, Rappi, restaurants, couriers, delivery tech) is the focus: read first.
+    """
     return (
-        2 * (item.country == "MX")
+        6 * ("food_delivery" in item.topics or "delivery_tech" in item.topics)
+        + 2 * ("delivery_tech" in item.topics)  # how delivery is run and optimised
+        + 2 * (item.country == "MX")
         + 2 * (len(item.companies) > 1)  # industry-wide
-        + min(len(item.also_in), 3)
+        + min(item.original_reports or len(item.also_in_publishers), 3)  # independent reports, not copies
         + item.is_new
     )
 
 
-def prepare_inputs(items, digests, compact_items=50, compact_promos=5):
+def prepare_inputs(items, digests, compact_items=50, compact_promos=5, foreign_per_group=15, merge_similar=True,
+                   foreign_claims=5):
     """
     Build only the digests the chosen models need, once:
       full    - every item, with article text (paid APIs)
       compact - the most relevant `compact_items` items, headlines only (local models), of which the
                 `compact_promos` most recently published Rappi promotions (news always outscores them)
+    The full digest is trimmed first (trim_digest_items: foreign_per_group, merge_similar), and articles from
+    outside Mexico show at most `foreign_claims` claims each.
     Returns {"full": (digest, refs), "compact": (digest, refs)} for the digests asked for.
     """
     inputs = {}
     if "full" in digests:
-        inputs["full"] = build_consolidated_digest(items, with_content=True)
+        kept, similar = trim_digest_items(items, foreign_per_group, merge_similar)
+        inputs["full"] = build_consolidated_digest(kept, with_content=True, similar=similar, foreign_claims=foreign_claims)
     if "compact" in digests:
         promos = sorted((i for i in items if isinstance(i, PromoItem)), key=lambda i: i.published, reverse=True)
         news = sorted((i for i in items if not isinstance(i, PromoItem)), key=_priority, reverse=True)
@@ -689,6 +942,11 @@ def normalise_citations(text):
                   lambda m: "".join(f"[{i}]" for i in re.findall(r"S\d+", m.group(1))), text)
 
 
+# Sections where repeating a story is fine: the executive summary restates the main ones, and explanations
+# and questions point back to the stories they are about.
+REPEATS_OK_IN = ("summary", "explanations", "questions")
+
+
 def evaluate(text, refs, sections=None):
     """Automatic quality checks that need no extra LLM call. `sections`: the headings the prompt asked for."""
     sections = sections or SECTIONS
@@ -702,11 +960,13 @@ def evaluate(text, refs, sections=None):
         "cited_bullets_pct": pct(cited, len(bullets)),
         "invalid_citations": sum(i not in refs for i in ids),
         "stories_cited": len(stories),
-        "mexico_pct": pct(sum(s.country == "MX" for s in stories), len(stories)),
+        # MX only when the story, headline or outlet says so: a Google News edition is not a location
+        "mexico_pct": pct(sum(s.country == "MX" and s.country_verified for s in stories), len(stories)),
+        "unverified_country_pct": pct(sum(not s.country_verified for s in stories), len(stories)),
         "sections": sum(s in text.lower() for s in sections),
         **{f"{c}_stories": sum(c in s.companies for s in stories) for c in LABELS},
         "industry_stories": sum(len(s.companies) > 1 for s in stories),
-        "cited_in_several_places": len(find_repeats(text)),
+        "cited_in_several_places": len(find_repeats(text, REPEATS_OK_IN)),
         "words": len(text.split()),
     }
 
@@ -733,14 +993,20 @@ def to_markdown(brief):
     exposed = lambda p: f"({', '.join(LABELS[c] for c in p.exposed)}) " if p.exposed else ""
     head_to_head = [f"- **{p.area.capitalize()}** (ahead: {LABELS.get(p.ahead, p.ahead)}): {p.text} {ids(p)}"
                     for p in brief.head_to_head]
+    whose = lambda p: f"({', '.join(LABELS.get(c, c.capitalize()) for c in p.companies)}) " if p.companies else ""
+    food = lambda part: bullets([p for p in brief.food_delivery if p.part == part], whose)
     return "\n".join([
         "## Executive summary", *bullets(brief.executive_summary),
+        *section("Food delivery", "\n### Mexico", *food("mexico"), "\n### Other markets", *food("other markets"),
+                 "\n### Technology and optimisation", *food("technology and optimisation")),
         *section("Market and regulation", *bullets(brief.market_and_regulation, exposed)),
         *[line for c in LABELS for line in company(c)],
         *section("Head to head", *head_to_head),
         *section("Market implications",
                  "\n### Threats", *bullets(brief.threats),
                  "\n### Opportunities", *bullets(brief.opportunities)),
+        *section("Possible explanations", *bullets(brief.possible_explanations)),
+        *section("Outstanding questions", *bullets(brief.outstanding_questions)),
         *section("Recommended actions", *bullets(brief.recommended_actions)),
         *section("Signals to watch", *bullets(brief.signals_to_watch)),
     ])
@@ -852,17 +1118,24 @@ def fast_reader(cfg: Config):
 
 def research_step(items, digests, cfg: Config, log: Log = print):
     """
-    Deep-dive searches, then article reading, with cfg.fast_model.
-    Returns (items, stats); stats holds what was done and what it cost.
+    Between collecting the news and writing the briefs:
+      1. deep dive, round 1: the fast model picks follow-up searches from every company's top headlines
+      2. the fast model reads the articles into a claims ledger (who said what), with identifiers
+      3. deep dive, rounds 2+: exact-phrase searches on those identifiers (bill, decree, case numbers, people)
+      4. original reports vs copies, by comparing the texts already read in each story (no model call)
+      5. contradictions within each story, for the brief's Outstanding questions (no model call)
+    Steps 2, 4 and 5 run only when a chosen model uses the full digest. Skipped, with a message, when
+    the fast model isn't ready. Returns (items, stats); stats holds what was done and what it cost.
     """
     companies = cfg.companies
+    queries, rounds = cfg.deep_dive_queries, cfg.deep_dive_rounds
     research.cache_options["enabled"] = cfg.use_cache
     stats = {"queries": [], "deep_dive_stories": 0, "deep_dive_by_company": {c: 0 for c in companies},
              "read": 0, "with_facts": 0, "facts_by_company": {c: 0 for c in companies},
-             "gnews_resolved": 0, "gnews_failed": 0, "tokens_in": 0, "tokens_out": 0, "cost": None, "skipped": ""}
-
-    queries, rounds = cfg.deep_dive_queries, cfg.deep_dive_rounds
-    if not (queries and rounds) and not (cfg.read_articles and "full" in digests):
+             "gnews_resolved": 0, "gnews_failed": 0, "tokens_in": 0, "tokens_out": 0, "cost": None, "skipped": "",
+             "stories": [], "outstanding_questions": [], "ledger": {}}
+    reading = cfg.read_articles and "full" in digests
+    if not (queries and rounds) and not reading:
         return items, stats
     spec = get_spec(cfg.fast_model)
     ready, status = check_model(spec)
@@ -872,55 +1145,129 @@ def research_step(items, digests, cfg: Config, log: Log = print):
         return items, stats
     ask, model_key = retrying_ask(spec, cfg.retries), f"{spec.provider}:{spec.model}"
 
-    # 1. Deep dive: follow-up searches picked from the most relevant headlines of every company
-    for round_no in range(1, rounds + 1 if queries else 1):
-        try:
-            planned, tokens_in, tokens_out = research.plan_deep_dive(
-                planning_headlines(items), queries, ask, model_key, previous=stats["queries"], companies=companies)
-        except Exception as e:
-            log(f"Deep dive round {round_no}: planning failed ({type(e).__name__}: {e}), skipping it")
-            break
-        stats["tokens_in"] += tokens_in
-        stats["tokens_out"] += tokens_out
-        if not planned:
-            log(f"Deep dive round {round_no}: no searches could be read from the model's answer")
-            break
+    def search(planned, round_no, require_keyword=True):
+        """Run follow-up searches and add their stories; returns the new items."""
+        nonlocal items
         found = research.deep_dive(planned, companies, max_age_days=cfg.max_age_days,
-                                   max_per_query=cfg.deep_dive_per_query, db_path=DEFAULT_DB, round_no=round_no)
+                                   max_per_query=cfg.deep_dive_per_query, db_path=DEFAULT_DB, round_no=round_no,
+                                   require_keyword=require_keyword)
         fresh = [i for i in found.items if i.is_new or not cfg.only_new]
         for item in fresh:
             item.publisher = item.publisher or item.source.replace("_", " ")  # link label, as in consolidate()
         before = {id(i) for i in items}
         items = _by_date(deduplicate(items + fresh))
-        added = [i for i in items if id(i) not in before]
-        stats["queries"] += planned
-        stats["deep_dive_stories"] += len(added)
-        for item in added:
+        new = [i for i in items if id(i) not in before]
+        stats["queries"] += [tuple(q[:2]) for q in planned]
+        stats["deep_dive_stories"] += len(new)
+        for item in new:
             for c in item.companies:
                 if c in stats["deep_dive_by_company"]:
                     stats["deep_dive_by_company"][c] += 1
-        for (market, query), (name, n) in zip(planned, found.counts.items()):
+        for (market, query, *_), (name, n) in zip(planned, found.counts.items()):
             log(f"  [{market}] {query}: {n} stories" + (f" (ERROR {found.errors[name]})" if name in found.errors else ""))
-        log(f"Deep dive round {round_no}: {len(added)} new stories added ({len(items)} in total) | "
+        log(f"Deep dive round {round_no}: {len(new)} new stories added ({len(items)} in total) | "
             + ", ".join(f"{LABELS[c]} {n}" for c, n in stats["deep_dive_by_company"].items()))
+        return new
 
-    # 2. Read the articles with the fast model (only the full digest uses article text)
-    if cfg.read_articles and "full" in digests:
-        ranked = sorted(items, key=_priority, reverse=True)  # overall ranking, all three companies
-        read = research.read_articles(ranked, ask, model_key, max_articles=cfg.max_articles, fields=cfg.article_fields)
+    def plan_from_headlines(round_no):
+        try:
+            planned, tokens_in, tokens_out = research.plan_deep_dive(
+                planning_headlines(items), queries, ask, model_key, previous=stats["queries"], companies=companies)
+        except Exception as e:
+            log(f"Deep dive round {round_no}: planning failed ({type(e).__name__}: {e}), skipping it")
+            return []
+        stats["tokens_in"] += tokens_in
+        stats["tokens_out"] += tokens_out
+        if not planned:
+            log(f"Deep dive round {round_no}: no searches could be read from the model's answer")
+        return planned
+
+    def read(batch, limit):
+        # different stories first, so the reading budget isn't spent on ten versions of one story
+        done = research.read_articles(embeddings.spread_out(sorted(batch, key=_priority, reverse=True)), ask, model_key,
+                                      max_articles=limit, fields=cfg.article_fields)
         for key in ("read", "with_facts", "gnews_resolved", "gnews_failed", "tokens_in", "tokens_out"):
-            stats[key] += read[key]
-        for c, n in read["by_company"].items():
+            stats[key] += done[key]
+        for c, n in done["by_company"].items():
             if c in stats["facts_by_company"]:
                 stats["facts_by_company"][c] += n
-        log(f"Read {read['read']} articles with {spec.label}: {read['with_facts']} had relevant facts ("
-            + ", ".join(f"{LABELS[c]} {n}" for c, n in stats["facts_by_company"].items())
-            + f") | Google News links: {read['gnews_resolved']} resolved, {read['gnews_failed']} not")
+        log(f"Read {done['read']} articles with {spec.label}: {done['with_facts']} had relevant claims ("
+            + ", ".join(f"{LABELS[c]} {n}" for c, n in done["by_company"].items() if c in companies)
+            + f") | Google News links: {done['gnews_resolved']} resolved, {done['gnews_failed']} not")
+
+    # 1. Deep dive, round 1: follow-up searches picked from the most relevant headlines of every company
+    if queries and rounds and (planned := plan_from_headlines(1)):
+        search(planned, 1)
+
+    # 2. Read the articles (overall ranking, all three companies): the claims ledger, and the identifiers
+    #    the next rounds search on
+    if reading:
+        read(items, cfg.max_articles)
+
+    # 3. Deep dive, rounds 2+: exact-phrase searches on identifiers from the articles, which find primary
+    #    sources that headline-style searches miss. Without article reading there are no identifiers,
+    #    so those rounds plan from the headlines again.
+    for round_no in range(2, rounds + 1 if queries else 2):
+        if reading:
+            planned = research.identifier_queries(sorted(items, key=_priority, reverse=True), queries,
+                                                  previous=stats["queries"])
+            if not planned:
+                log(f"Deep dive round {round_no}: no identifiers left to search")
+                break
+            log(f"Deep dive round {round_no}: searching identifiers from the articles")
+            if new := search(planned, round_no, require_keyword=False):
+                read(new, max(cfg.max_articles // 2, 1))
+        elif planned := plan_from_headlines(round_no):
+            search(planned, round_no)
+        else:
+            break
+
+    if reading:
+        # 4. Original reports vs copies: compare the texts already read in each story cluster
+        stats["stories"] = research.find_original_reports(items)
+        several = [c for c in stats["stories"] if c["outlets"] > 1]
+        log(f"Original reports: {len(several)} stories ran in several outlets;"
+            f" {sum(c['original_reports'] == 1 for c in several)} of them have a single original report"
+            f" (the other outlets copy it); {sum(bool(i.copy_of) for i in items)} items are copies")
+
+        # 5. Contradictions within each story: they go to the brief's Outstanding questions
+        conflicts = research.find_contradictions(items)
+        stats["outstanding_questions"] = [
+            {k: c[k] for k in ("id", "what", "kind", "note")}
+            | {"claims": [{"publisher": i.publisher or i.source, "url": i.url,
+                           **{k: v for k, v in cl.items() if k != "conflict"}} for i, cl in c["claims"]]}
+            for c in conflicts]
+        for c in conflicts:
+            log(f"  {c['id']} {c['what']}: {c['kind']}" + (f" ({c['note']})" if c["note"] else ""))
+        ledger = stats["ledger"] = research.ledger_summary(items)
+        own = ", ".join(f"{LABELS[c]} {n}" for c, n in ledger["stories_on_company_word_only"].items() if c in companies)
+        log(f"Claims ledger: {ledger['claims']} claims in {ledger['stories_with_claims']} stories;"
+            f" stories resting on one company's word alone: {own}; {len(conflicts)} outstanding question(s)")
+        log(f"Countries: {ledger['country_from_story']} from the article, {ledger['country_from_headline']} from the headline,"
+            f" {ledger['country_from_publisher']} from the outlet,"
+            f" {ledger['country_unverified']} unverified (search edition only)")
 
     stats["cost"] = cost_of(spec, stats["tokens_in"], stats["tokens_out"])
     cost = f"${stats['cost']:.4f}" if stats["cost"] is not None else "price unknown"
     log(f"Research step: {stats['tokens_in']:,} + {stats['tokens_out']:,} tokens, {cost} (cached answers are free)")
     return items, stats
+
+
+def outstanding_table(stats):
+    """The research step's outstanding questions, one row per side, for the notebook."""
+    return pd.DataFrame([
+        {"question": q["id"], "what": q["what"], "kind": q["kind"], "note": q["note"],
+         "publisher": c["publisher"], "said_by": c.get("said_by", ""), "figure": c.get("number") or c.get("event_date", "")}
+        for q in (stats or {}).get("outstanding_questions", []) for c in q["claims"]
+    ])
+
+
+def stories_table(stats):
+    """Stories carried by several outlets: how many original reports they really have."""
+    rows = [{"story": s["cluster"], "outlets": s["outlets"], "original_reports": s["original_reports"],
+             "unread": s["unread"], "headline": s["titles"][0]} for s in (stats or {}).get("stories", [])]
+    df = pd.DataFrame(rows)
+    return df.sort_values(["outlets", "original_reports"], ascending=[False, True]) if not df.empty else df
 
 
 # ---------------------------------------------------------------------------
@@ -942,9 +1289,60 @@ def fetch_for_analyst(cfg: Config):
     return fetch
 
 
-def run_analyst(base, spec, inputs, cfg: Config, log: Log = print):
-    """Run the agent with `spec` on the brief in `base` (a BriefResult). Returns (BriefResult, AnalystResult or None)."""
-    refs = inputs[base.digest][1]  # the same ids the brief cites
+# Google News searches for the analyst's timeline: what has been building over the last year. Spanish, Mexico
+# edition: the brief is about Mexico. Each must name one of the companies (the scraper's filters keep only those).
+TIMELINE_QUERIES = [
+    '"DiDi Food" OR "Uber Eats" OR Rappi M\u00e9xico',
+    "(DiDi OR Uber OR Rappi) (repartidores OR plataformas digitales OR IMSS)",
+    "(DiDi OR Uber OR Rappi) (inversi\u00f3n OR resultados OR adquisici\u00f3n OR venta) M\u00e9xico",
+    '("DiDi Card" OR RappiCard OR "Uber" tarjeta) cr\u00e9dito M\u00e9xico',
+    "Rappi Turbo OR Rappi supermercado OR \"Uber Eats\" supermercado M\u00e9xico",
+    "DiDi M\u00e9xico", "Uber M\u00e9xico", "Rappi M\u00e9xico",
+]
+
+
+def analyst_timeline(refs, cfg: Config, log: Log = print):
+    """
+    Older headlines for the analyst: Google News searches over cfg.analyst_timeline_days (free, no model call),
+    without this period's stories, a few per month (the most relevant first), oldest first.
+    Returns (text, timeline_refs): one headline per line under its month, with ids that continue the digest's
+    ([S601], ...), so the analyst can cite them and link_citations() turns them into links.
+    """
+    days = cfg.analyst_timeline_days
+    if not days or days <= cfg.max_age_days:
+        return "", {}
+    sources = [market_scraper.Source(f"timeline_{n}", "gnews", query=q) for n, q in enumerate(TIMELINE_QUERIES, 1)]
+    found = market_scraper.collect(cfg.companies, sources=sources, max_age_days=days, db_path=None, include_promos=False)
+    recent = {i.url for i in refs.values()} | {i.key for i in refs.values()}
+    cutoff = date.today().toordinal() - cfg.max_age_days
+    older = [i for i in found.items if i.date and i.date.date().toordinal() < cutoff
+             and i.url not in recent and i.key not in recent]
+    by_month = {}
+    for item in sorted(older, key=_priority, reverse=True):
+        by_month.setdefault(item.published[:7], []).append(item)
+    per_month = max(cfg.analyst_timeline_items // max(len(by_month), 1), 2)
+    picked = [i for month in sorted(by_month) for i in sorted(by_month[month][:per_month], key=lambda i: i.published)]
+    picked = picked[:cfg.analyst_timeline_items]
+    start = max((int(r[1:]) for r in refs if r[1:].isdigit()), default=0) + 1
+    timeline_refs = {f"S{start + n}": item for n, item in enumerate(picked)}
+    lines, month = [], ""
+    for ref, item in timeline_refs.items():
+        if item.published[:7] != month:
+            month = item.published[:7]
+            lines.append(f"\n### {month}")
+        lines.append(f"- {headline(ref, item)}")
+    log(f"Analyst timeline: {len(picked)} headlines from {len(by_month)} months before this period "
+        f"({len(older)} found)")
+    return "\n".join(lines).strip(), timeline_refs
+
+
+def run_analyst(base, spec, inputs, cfg: Config, log: Log = print, timeline=("", {})):
+    """
+    Run the agent with `spec` on the brief in `base` (a BriefResult). Returns (BriefResult, AnalystResult or None).
+    timeline: (text, refs) from analyst_timeline(), shared by every analyst model.
+    """
+    timeline_text, timeline_refs = timeline
+    refs = inputs[base.digest][1] | timeline_refs  # the ids the brief cites, plus the timeline's
     result = BriefResult(f"{spec.label} [analyst agent]", base.digest)
     # local models have small context windows: read fewer stories, and less of each
     budget = dict(max_stories=10, chars_per_story=600) if spec.provider == "ollama" else {}
@@ -953,15 +1351,22 @@ def run_analyst(base, spec, inputs, cfg: Config, log: Log = print):
         questions=cfg.analyst_questions,
         fetch_content=fetch_for_analyst(cfg),
         log=lambda msg: log(f"{spec.label:22}{msg}"),  # models run in parallel: tag each line
+        background=BACKGROUND_BRIEFING if cfg.analyst_background else "",
+        timeline=timeline_text if spec.provider != "ollama" else "",  # too long for a local model's context
         **budget,
     )
+    read_before, write_before = cache_snapshot(spec)
     try:
         out = agent.run(base.raw, refs, max_age_days=cfg.max_age_days)
     except Exception as e:
         result.error = f"{type(e).__name__}: {e}"[:300]
         return result, None
+    read_after, write_after = cache_snapshot(spec)
+    cache_read, cache_write = read_after - read_before, write_after - write_before
+    if cache_read or cache_write:
+        log(f"{spec.label:22}  cache    {cache_read:>7,} read  {cache_write:>6,} written")
     result.seconds, result.input_tokens, result.output_tokens = out.seconds, out.input_tokens, out.output_tokens
-    result.cost = cost_of(spec, out.input_tokens, out.output_tokens)
+    result.cost = cost_of(spec, out.input_tokens, out.output_tokens, cache_read, cache_write)
     result.raw = normalise_citations(out.text)
     result.brief = link_citations(result.raw, refs)
     result.metrics = evaluate(result.raw, refs, ANALYST_SECTIONS)
@@ -993,10 +1398,17 @@ def run_analysts(results, inputs, cfg: Config, log: Log = print):
         else:
             log(f"Skipping {spec.label}: {status}")
     log(f"Analyst agent on the brief by {base_label}: {', '.join(s.label for s in specs) or 'no model ready'}")
+    if not specs:
+        return {}
+    try:
+        timeline = analyst_timeline(inputs[briefs[base_label].digest][1], cfg, log)
+    except Exception as e:  # the timeline is extra context: the agent still runs without it
+        log(f"Analyst timeline skipped ({type(e).__name__}: {e})")
+        timeline = ("", {})
 
     runs = {}
     with ThreadPoolExecutor(max_workers=max(len(specs), 1)) as pool:  # API calls mostly wait: run them together
-        for result, out in pool.map(lambda s: run_analyst(briefs[base_label], s, inputs, cfg, log), specs):
+        for result, out in pool.map(lambda s: run_analyst(briefs[base_label], s, inputs, cfg, log, timeline), specs):
             runs[result.label] = (result, out)
     return runs
 
@@ -1019,7 +1431,8 @@ def analysis_markdown(label, result, out):
 def save_results(results, items, folder=BRIEFS_DIR, inputs=None, research_stats=None):
     """
     Write each brief to Markdown (and JSON, in structured mode), the comparison table and the consolidated items to CSV.
-    inputs, research_stats: also save the digests the models got and what the research step did.
+    inputs, research_stats: also save the digests the models got, every claim with who made it
+    (claims_<date>.csv) and what the research step did (research_<date>.json).
     """
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -1036,12 +1449,19 @@ def save_results(results, items, folder=BRIEFS_DIR, inputs=None, research_stats=
             "id": i.id, "is_new": i.is_new, "group": group_of(i),
             "companies": "; ".join(sorted(i.companies)), "published": i.published, "source": i.source,
             "publisher": i.publisher, "title": i.title, "url": i.url, "country": i.country,
-            "topics": "; ".join(i.topics), "also_in": "; ".join(i.also_in), "summary": i.summary,
+            "country_basis": i.country_basis, "basis": i.basis, "cluster": i.cluster, "outlets": i.outlets,
+            "original_reports": i.original_reports, "copy_of": i.copy_of, "topics": "; ".join(i.topics),
+            "also_in": "; ".join(i.also_in), "also_in_publishers": "; ".join(i.also_in_publishers),
+            "summary": i.summary,
         }
         for i in items
     ]).to_csv(folder / f"intelligence_items_{stamp}.csv", index=False, encoding="utf-8-sig")
     for name, (digest, _) in (inputs or {}).items():
         (folder / f"digest_{stamp}_{name}.md").write_text(digest, encoding="utf-8")
+    if inputs and "full" in inputs:
+        rows = research.claims_ledger(inputs["full"][1])
+        if rows:
+            pd.DataFrame(rows).to_csv(folder / f"claims_{stamp}.csv", index=False, encoding="utf-8-sig")
     if research_stats:
         (folder / f"research_{stamp}.json").write_text(
             json.dumps(research_stats, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1099,6 +1519,8 @@ def run_pipeline(cfg: Config | None = None, log: Log = print) -> Run:
     log(f"Consolidated: {len(items)} items")
 
     digests = {m.digest for m in chosen}
+    embeddings.options["enabled"] = cfg.use_embeddings
+    log(embeddings.status())  # loads the model once (a few seconds; ~470 MB download the first time)
     items, run.research_stats = research_step(items, digests, cfg, log)
     if "full" in digests and not (cfg.read_articles and run.research_stats["read"]):
         # page text instead of facts, only for the full digest; promotions already carry their terms
@@ -1106,7 +1528,13 @@ def run_pipeline(cfg: Config | None = None, log: Log = print) -> Run:
                                      max_gnews=cfg.max_articles, rank=_priority)
         log(f"Google News links: {found['gnews_resolved']} resolved, {found['gnews_failed']} not")
     run.items = items
-    run.inputs = prepare_inputs(items, digests, compact_items=cfg.compact_items)
+    run.inputs = prepare_inputs(items, digests, compact_items=cfg.compact_items,
+                                foreign_per_group=cfg.foreign_headlines_per_group,
+                                merge_similar=cfg.merge_similar_headlines,
+                                foreign_claims=cfg.foreign_claims_per_item)
+    if "full" in run.inputs:
+        log(f"Full digest: {len(run.inputs['full'][1])} of {len(items)} items "
+            "(unread foreign headlines capped, near-identical headlines merged)")
     log(" | ".join(f"{name} digest: ~{len(text) // 4:,} tokens" for name, (text, _) in run.inputs.items()))
     log("Running: " + ", ".join(m.label for m in chosen) + " | output: " + ("JSON" if cfg.structured else "Markdown"))
 

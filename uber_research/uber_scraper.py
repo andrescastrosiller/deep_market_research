@@ -135,8 +135,17 @@ TOPICS = {
                         r"|sin autorizacion|retendra|demanda|juez|tribunal|suprema corte"
                         r"|regulat|\blaw\b|legislat|court|lawsuit|antitrust|\btax|ban\b",
     "drivers_couriers": r"repartidor|conductor|chofer|socio|trabajador|driver|courier|gig worker|earnings guarantee",
-    "delivery_grocery": r"\beats\b|delivery|entrega|comida|restaurante|supermercado|grocery|cornershop|despensa"
-                        r"|postmates|drone",
+    # "entrega" alone is not delivery ("entregar un padrón" = hand over a list): only the delivery phrases
+    "delivery_grocery": r"\beats\b|ubereats|delivery|entregas? a domicilio|a domicilio|\bpedidos?\b|repartidor"
+                        r"|comida|restaurante|supermercado|grocery|cornershop|despensa|didi food|rappi|doordash"
+                        r"|postmates|instacart|deliveroo|just eat|ifood|drone",
+    # How delivery works: robots, drones, dispatch and batching, routing, delivery times, AI for orders.
+    # Only delivery-specific terms: plain "AI" or "algorithm" would pull in robotaxi and finance stories.
+    "delivery_tech": r"robots?\b|robo courier|drones?\b|serve robotics|avride|coco robot|flytrex|\bwing\b"
+                     r"|agentic|ai agents?|ai-native|ordering (app|platform)"
+                     r"|starship|nuro|drone deliver|entrega con drones?|batching|batched|dispatch|routing|ruteo"
+                     r"|delivery times?|tiempos? de entrega|tiempo estimado|\beta\b|order (batching|assignment)"
+                     r"|optimi[sz]|optimiza",
     "mobility": r"viaje|movilidad|taxi|\bmoto|\brides?\b|aeropuerto|airport|robotaxi|autonom|waymo|uber x\b",
     "financials": r"ingreso|ganancia|utilidad|resultados|trimestr|\baccion(es)?\b|revenue|earnings|quarter"
                   r"|guidance|stock|shares|10-q|10-k|8-k|bookings|ebitda",
@@ -170,6 +179,7 @@ class Source:
     article_pattern: str = ""    # for html: regex the link path must match
     title_pattern: str = ""      # optional regex the title must match
     require_keyword: bool = True # set False for feeds that are already Uber-only
+    publisher: str = ""          # for rss / html: the outlet's name, when its items don't carry one
     enabled: bool = True
 
 
@@ -196,11 +206,20 @@ SOURCES: list[Source] = [
     _gn("bloomberg", site="bloomberg.com", lang="en-US", country="US", query="Uber"),
     _gn("reuters", site="reuters.com", lang="en-US", country="US", query="Uber"),
     _gn("cnbc", site="cnbc.com", lang="en-US", country="US", query="Uber"),
-    Source("techcrunch", "rss", url="https://techcrunch.com/tag/uber/feed/", require_keyword=False),
-    Source("techcrunch_uber_eats", "rss", url="https://techcrunch.com/tag/uber-eats/feed/", require_keyword=False),
-    Source("the_verge", "rss", url="https://www.theverge.com/rss/uber/index.xml", require_keyword=False),
+    Source("techcrunch", "rss", url="https://techcrunch.com/tag/uber/feed/", require_keyword=False,
+           publisher="TechCrunch"),
+    Source("techcrunch_uber_eats", "rss", url="https://techcrunch.com/tag/uber-eats/feed/", require_keyword=False,
+           publisher="TechCrunch"),
+    Source("the_verge", "rss", url="https://www.theverge.com/rss/uber/index.xml", require_keyword=False,
+           publisher="The Verge"),
     Source("yahoo_finance_us", "rss",
-           url="https://feeds.finance.yahoo.com/rss/2.0/headline?s=UBER&region=US&lang=en-US"),
+           url="https://feeds.finance.yahoo.com/rss/2.0/headline?s=UBER&region=US&lang=en-US", publisher="Yahoo Finance"),
+    # --- Food delivery (the focus): Uber Eats, and the technology behind it --
+    _gn("gnews_mx_eats", query='"Uber Eats" México'),
+    _gn("gnews_eats_global", lang="en-US", country="US", query='"Uber Eats"'),
+    # (no parentheses: Google News returns off-topic results for "Uber Eats" (a OR b))
+    _gn("gnews_delivery_robots", lang="en-US", country="US", query='"Uber Eats" robot OR drone OR autonomous'),
+    _gn("gnews_delivery_ai", lang="en-US", country="US", query='"Uber Eats" AI OR algorithm OR dispatch OR batching'),
     # --- Restaurant and delivery trade press ---------------------------------
     _gn("trade_press", lang="en-US", country="US", query=(
         '"Uber Eats" (site:restaurantdive.com OR site:nrn.com OR site:pymnts.com '
@@ -239,6 +258,11 @@ COUPON_TITLE_RE = re.compile(
     r"\bcupon(es)?\b|\bcodigos? (promocional(es)?|de descuento)\b|\bpromo ?codes?\b|\bcoupons?\b")
 
 
+# Sponsorship mentions: France's football league is "Ligue 1 Uber Eats", and arenas carry Uber's name.
+# Sports results, not news about Uber. Matched on the accent-stripped, lower-case headline.
+SPONSORSHIP_TITLE_RE = re.compile(r"\bligue 1\b|uber (eats )?arena|uber eats (cup|music hall)")
+
+
 def get_source(name):
     return next(s for s in SOURCES if s.name == name)
 
@@ -255,15 +279,49 @@ class Item:
     url: str
     published: str = ""          # ISO 8601, UTC; empty if the source gives no date
     publisher: str = ""
+    publisher_url: str = ""      # the outlet's home page, from Google News' <source url=...>
     summary: str = ""
     lang: str = ""
-    country: str = ""
+    country: str = ""            # where the story happens, as far as we know (see country_basis)
     topics: list[str] = field(default_factory=list)
     competitors: list[str] = field(default_factory=list)
-    also_in: list[str] = field(default_factory=list)  # other sources carrying the same story
+    also_in: list[str] = field(default_factory=list)  # other sources (feeds) carrying the same headline
+    also_in_publishers: list[str] = field(default_factory=list)  # the distinct outlets behind them
     content: str = ""            # article text, filled by add_article_contents()
     is_new: bool = True          # not seen in a previous run (SQLite history)
     first_seen: str = ""
+    # The Google News edition that was searched ("MX" for gl=MX). It says which
+    # search found the story, NOT where the story happens: the MX edition also
+    # returns Costa Rican, Chilean and Californian stories in Spanish.
+    edition: str = ""
+    # How `country` was decided: "story" (the article text, read by the fast model),
+    # "headline" (a place named in the headline), "publisher" (the outlet's domain or
+    # name), "edition" (only the search edition: unverified) or "" (unknown).
+    country_basis: str = ""
+    # Filled by research.read_articles(): what the article's claims rest on
+    # e.g. "press release (Uber)", "own reporting", and the claims themselves with
+    # who made them (see research.CLAIM_KEYS).
+    basis: str = ""
+    claims: list[dict] = field(default_factory=list)
+    # Names and numbers that identify the story's primary sources (people, bill and
+    # decree numbers, court cases), filled by research.read_articles() and searched
+    # in the deep dive's later rounds: [{"type": "bill", "value": "expediente 23.736"}]
+    identifiers: list[dict] = field(default_factory=list)
+    # Filled by research.find_original_reports(): the story cluster this item belongs to
+    # ("K3"), how many outlets ran it, how many of their texts are original reports
+    # (not copies of each other) and how many couldn't be read; and, for a copy,
+    # the id of the item it copies and how much of the text is the same.
+    cluster: str = ""
+    outlets: int = 0
+    original_reports: int = 0
+    unread_reports: int = 0
+    origin: str = ""             # id of the original report this item's text belongs to
+    copy_of: str = ""            # URL of the original, when this item's text is a copy
+    copy_similarity: float = 0.0
+
+    @property
+    def country_verified(self):
+        return bool(self.country) and self.country_basis in ("story", "headline", "publisher")
 
     @property
     def key(self):
@@ -328,6 +386,140 @@ def _html_to_text(html):
 
 
 # ---------------------------------------------------------------------------
+# Where a story happens
+# ---------------------------------------------------------------------------
+# A Google News edition is a geotag on the *search*, not on the story: the Mexico
+# edition (gl=MX) returns any Spanish-language story it finds relevant, including
+# Costa Rican (La Nación, Delfino.cr), Chilean (BioBioChile) and Californian
+# (CalMatters en español) ones. So the country comes from the story where possible:
+#   1. the article text, when the fast model reads it (research.read_articles) -> "story"
+#   2. a place named in the headline ("... en Veracruz", "Costa Rica ...")      -> "headline"
+#   3. the outlet's domain (.cr, .cl, .com.mx, ...) or name ("BioBioChile")    -> "publisher"
+#   4. only the edition that was searched                                     -> "edition" (unverified)
+# The outlet's country comes after the headline because a Mexican paper also
+# reports on Chile or the US: the outlet says where it is, not where the story is.
+
+# Country-code top-level domains of the markets the brief may see. Generic ones
+# (.com, .org, .net, .news, ...) say nothing and are not listed. A bare ".co" is
+# used worldwide as a short ".com" (modernretail.co is American), so only
+# ".com.co", ".gov.co", ... count as Colombia (see _domain_country).
+CCTLD_COUNTRY = {
+    "mx": "MX", "cr": "CR", "cl": "CL", "pe": "PE", "ar": "AR", "br": "BR", "es": "ES",
+    "ec": "EC", "gt": "GT", "uy": "UY", "ve": "VE", "bo": "BO", "py": "PY", "do": "DO", "pa": "PA",
+    "hn": "HN", "sv": "SV", "ni": "NI", "pr": "PR", "uk": "GB", "ca": "CA", "au": "AU", "in": "IN",
+}
+
+# Country names that show up in outlet names ("La Nación Costa Rica", "BioBioChile",
+# "Infobae México"). Matched on the accent-stripped, lower-case publisher name.
+_NAME_COUNTRY = [
+    (r"costa ?rica", "CR"), (r"chile", "CL"), (r"colombia", "CO"), (r"peru\b", "PE"), (r"argentin", "AR"),
+    (r"brasil|brazil", "BR"), (r"espana|spain", "ES"), (r"ecuador", "EC"), (r"guatemala", "GT"),
+    (r"uruguay", "UY"), (r"venezuela", "VE"), (r"bolivia", "BO"), (r"paraguay", "PY"),
+    (r"dominicana", "DO"), (r"panama", "PA"), (r"honduras", "HN"), (r"el salvador", "SV"),
+    (r"nicaragua", "NI"), (r"puerto rico", "PR"), (r"mexic|\bmx\b", "MX"),
+]
+
+# Outlets whose name and domain don't give their country away. Add to it as you meet them.
+KNOWN_PUBLISHERS = {
+    "calmatters": "US", "los angeles times": "US", "reuters": "", "bloomberg linea": "",
+    "milenio": "MX", "el universal": "MX", "el financiero": "MX", "el economista": "MX", "expansion": "MX",
+    "forbes mexico": "MX", "xataka mexico": "MX", "la jornada": "MX", "proceso": "MX", "excelsior": "MX",
+    "el ceo": "MX", "sin embargo": "MX", "infobae": "",
+}
+
+# The same, by domain: Google News gives the outlet's home page, and a resolved link
+# its article URL. "La Nación" alone could be Costa Rican or Argentinian; nacion.com is Costa Rican.
+KNOWN_DOMAINS = {
+    "nacion.com": "CR", "crhoy.com": "CR", "teletica.com": "CR", "elobservador.cr": "CR",
+    "lanacion.com.ar": "AR", "calmatters.org": "US", "latimes.com": "US", "sfchronicle.com": "US",
+    "milenio.com": "MX", "laverdadnoticias.com": "MX", "eltiempo.com": "CO", "semana.com": "CO",
+    "latercera.com": "CL", "emol.com": "CL",
+}
+
+# Places named in a headline: country names and unambiguous Mexican states and cities.
+# Ambiguous names (Santiago, Córdoba, León, San José, Guerrero, Hidalgo, ...) are left out
+# on purpose: no country is better than a wrong one. Accent-stripped, lower case.
+HEADLINE_PLACES = {
+    "MX": r"mexico|mexican[oa]s?|cdmx|edomex|jalisco|guadalajara|monterrey|nuevo leon|veracruz|puebla"
+          r"|queretaro|yucatan|cancun|quintana roo|tijuana|baja california|chihuahua|sonora|oaxaca|chiapas"
+          r"|guanajuato|coahuila|sinaloa|culiacan|tabasco|michoacan|morelos|aguascalientes|san luis potosi"
+          r"|tamaulipas|zacatecas|acapulco|imss|semovi|sheinbaum",
+    "CR": r"costa ?rica|costarricense\w*",
+    "CL": r"chile|chilen[oa]s?",
+    "CO": r"colombia\w*|bogota|medellin",
+    "AR": r"argentin\w*|buenos aires",
+    "PE": r"peru|peruan[oa]s?",
+    "BR": r"brasil\w*|brazil\w*|sao paulo",
+    "ES": r"espana|madrid|barcelona",
+    "US": r"estados unidos|eeuu|ee uu|united states|california\w*|nueva york|new york|texas|florida"
+          r"|san francisco|chicago",
+}
+_HEADLINE_PLACE_RES = {c: re.compile(rf"\b(?:{p})\b") for c, p in HEADLINE_PLACES.items()}
+
+
+def headline_country(title):
+    """The country a headline names, or "" when it names none or several."""
+    text = _strip_accents(title or "").lower()
+    found = {c for c, rx in _HEADLINE_PLACE_RES.items() if rx.search(text)}
+    return found.pop() if len(found) == 1 else ""
+
+
+def _domain_country(url_or_host):
+    """Country from a domain: KNOWN_DOMAINS, Uber's regional pages, then its country-code TLD, or ""."""
+    parsed = urlparse(url_or_host if "//" in url_or_host else f"//{url_or_host}")
+    host = parsed.netloc.lower().rstrip(".").removeprefix("www.")
+    if not host or host == "news.google.com":
+        return ""
+    for domain, code in KNOWN_DOMAINS.items():
+        if host == domain or host.endswith("." + domain):
+            return code
+    if host.endswith("uber.com") and (m := re.match(r"/([a-z]{2})/", parsed.path)):
+        return m.group(1).upper()  # uber.com/mx/es/newsroom/... -> MX
+    if re.search(r"\.(com|gov|org|edu|net)\.co$", host):
+        return "CO"
+    tld = host.rsplit(".", 1)[-1] if "." in host else ""
+    return CCTLD_COUNTRY.get(tld, "")
+
+
+def publisher_country(publisher="", url="", site="", publisher_url=""):
+    """
+    The outlet's country from its domain or name, or "" when they don't say.
+    The URL of a Google News item is a news.google.com link until it is resolved;
+    publisher_url (Google News' <source url=...>) gives the outlet's domain before that.
+    """
+    name = _strip_accents(publisher).lower().strip()
+    for candidate in (publisher_url, site, "" if is_gnews(url) else url):
+        if candidate and (found := _domain_country(candidate)):
+            return found
+    if name in KNOWN_PUBLISHERS:
+        return KNOWN_PUBLISHERS[name]
+    if re.fullmatch(r"[\w.-]+\.[a-z]{2}", name):  # an outlet named after its domain: "Delfino.cr"
+        if found := _domain_country(name):
+            return found
+    for pattern, code in _NAME_COUNTRY:
+        if re.search(pattern, name):
+            return code
+    return ""
+
+
+def set_country(item, site=""):
+    """
+    Set item.country / item.country_basis from the best evidence there is: a place
+    in the headline, then the outlet, then (unverified) the search edition.
+    A country read from the story itself is never overwritten.
+    """
+    if item.country_basis == "story":
+        return item
+    if found := headline_country(item.title):
+        item.country, item.country_basis = found, "headline"
+    elif found := publisher_country(item.publisher, item.url, site, item.publisher_url):
+        item.country, item.country_basis = found, "publisher"
+    elif item.edition:
+        item.country, item.country_basis = item.edition, "edition"
+    return item
+
+
+# ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
 
@@ -380,25 +572,30 @@ def _parse_feed(content, src):
     root = ET.fromstring(content)
     atom = "{http://www.w3.org/2005/Atom}"
     lang = src.lang if src.kind == "gnews" else ""
-    country = src.country if src.kind == "gnews" else ""
+    edition = src.country if src.kind == "gnews" else ""  # the search's edition, not the story's country
     items = []
     for node in root.iter("item"):
         title = (node.findtext("title") or "").strip()
-        publisher = (node.findtext("source") or "").strip()
+        source_node = node.find("source")
+        publisher = (source_node.text or "").strip() if source_node is not None else src.publisher
+        # Google News gives the outlet's home page here (<source url="https://www.nacion.com">),
+        # so its domain is known before the news.google.com link is resolved.
+        publisher_url = source_node.get("url", "") if source_node is not None else ""
         if publisher:
             title = title.removesuffix(f" - {publisher}")  # Google News appends the outlet
         date = _parse_date(node.findtext("pubDate"))
         summary = "" if src.kind == "gnews" else _html_to_text(node.findtext("description"))
-        items.append(Item(
+        items.append(set_country(Item(
             source=src.name, title=title, url=_clean_link((node.findtext("link") or "").strip()),
-            published=date.isoformat() if date else "", publisher=publisher,
-            summary=summary[:500], lang=lang, country=country,
-        ))
+            published=date.isoformat() if date else "", publisher=publisher, publisher_url=publisher_url,
+            summary=summary[:500], lang=lang, edition=edition,
+        ), site=src.site))
     for node in root.iter(f"{atom}entry"):
         link = node.find(f"{atom}link")
         date = _parse_date(node.findtext(f"{atom}published") or node.findtext(f"{atom}updated"))
         items.append(Item(
             source=src.name, title=(node.findtext(f"{atom}title") or "").strip(),
+            publisher=src.publisher,
             url=link.get("href", "") if link is not None else "",
             published=date.isoformat() if date else "",
             summary=_html_to_text(node.findtext(f"{atom}summary"))[:500],
@@ -476,7 +673,7 @@ def _fetch_html(src):
         if item is None:
             if not title:  # e.g. an image link; the titled link to the same article comes later
                 continue
-            item = by_url[href] = Item(source=src.name, title=title, url=href)
+            item = by_url[href] = Item(source=src.name, title=title, url=href, publisher=_site_name(domain))
             items.append(item)
         if not item.published and (dt := _card_date(a, pattern)):
             item.published = dt.isoformat()
@@ -525,6 +722,8 @@ def _keep(item, src, cutoff):
         return False
     if _is_coupon_post(item):
         return False
+    if SPONSORSHIP_TITLE_RE.search(_strip_accents(item.title).lower()):
+        return False
     if src.title_pattern and not re.search(src.title_pattern, item.title):
         return False
     if src.require_keyword and not KEYWORD_RE.search(f"{item.title} {urlparse(item.url).path}"):
@@ -547,11 +746,28 @@ def _similar(a, b, threshold=0.8):
     return len(ta & tb) / len(ta | tb) >= threshold
 
 
+def _site_name(domain):
+    """The outlet's name for a page scraped directly: "Uber" for uber.com, else the domain."""
+    host = domain.lower().removeprefix("www.")
+    return "Uber" if host == "uber.com" or host.endswith(".uber.com") else host
+
+
+def _outlet_key(name):
+    """Outlet names compared without case and accents ("EL CEO" = "El Ceo")."""
+    return _strip_accents(name or "").lower().strip()
+
+
 def deduplicate(items):
     """
     Drop the same story carried by several sources. The first occurrence wins
     (sources earlier in the registry have priority); the others are recorded in
-    `also_in`, which is a rough signal of how widely a story is covered.
+    `also_in` (the feeds) and `also_in_publishers` (the distinct outlets).
+
+    What this is NOT: confirmation. Items are matched on near-identical headlines,
+    and outlets that run the same headline are usually reprinting one wire story
+    or one Uber press release, not reporting it independently. Two searches that
+    find the same outlet's article count once in `also_in_publishers`. Read it as
+    "how widely the story spread", never as "how many sources confirm it".
     """
     kept, by_key, by_url = [], {}, {}
     for item in items:
@@ -561,6 +777,10 @@ def deduplicate(items):
         if match is not None:
             if item.source != match.source and item.source not in match.also_in:
                 match.also_in.append(item.source)
+            outlet = item.publisher or item.source
+            if _outlet_key(outlet) != _outlet_key(match.publisher or match.source) \
+                    and _outlet_key(outlet) not in map(_outlet_key, match.also_in_publishers):
+                match.also_in_publishers.append(outlet)
             continue
         kept.append(item)
         by_key[item.key] = item
@@ -805,6 +1025,7 @@ def add_article_contents(items, max_chars=2_000, workers=8, max_gnews=40, rank=N
         real = resolve_gnews_url(item.url)
         if real:
             item.url = real
+            set_country(item)  # the publisher's domain is known now
         return bool(real)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -830,7 +1051,9 @@ def add_article_contents(items, max_chars=2_000, workers=8, max_gnews=40, rank=N
 # ---------------------------------------------------------------------------
 
 CSV_FIELDS = ["id", "is_new", "first_seen", "published", "source", "publisher", "title", "url",
-              "topics", "competitors", "also_in", "lang", "country", "summary"]
+              "topics", "competitors", "also_in", "also_in_publishers", "lang", "country", "country_basis",
+              "edition", "basis", "cluster", "outlets", "original_reports", "unread_reports", "copy_of",
+              "summary"]
 
 
 def export_csv(items, path):
@@ -844,52 +1067,210 @@ def export_csv(items, path):
         for item in items:
             row = asdict(item)
             row["id"] = item.id
-            for key in ("topics", "competitors", "also_in"):
+            for key in ("topics", "competitors", "also_in", "also_in_publishers"):
                 row[key] = "; ".join(row[key])
             writer.writerow(row)
     return path
 
 
-def build_digest(items, group_by="topic", with_content=True):
+def _claims_to_show(refs, ref_of, foreign_claims=None, merge_repeats=True):
+    """
+    The claims each read article shows in the digest: {ref: [(claim, [refs that also report it])]}, and
+    {ref: {earlier ref: n}} for the claims an article repeats from articles listed before it.
+    A COPY shows none (its original has them); an article from outside Mexico shows the first `foreign_claims`.
+    With embeddings, a claim stating the same fact as one already listed under another article, with the same
+    figures, is listed once and credited to both. Claims in an outstanding question are always listed.
+    """
+    try:
+        import embeddings  # imported here: the scraper also runs on its own, without it
+    except ImportError:
+        embeddings = None
+
+    shown = {}
+    for ref, item in refs.items():
+        if not item.claims:
+            continue
+        claims = [] if item.copy_of and item.copy_of in ref_of else item.claims
+        if foreign_claims is not None and item.country != "MX":
+            claims = claims[:foreign_claims]
+        shown[ref] = [(c, []) for c in claims]
+    repeated = {}
+    flat = [(ref, n, c) for ref, lst in shown.items() for n, (c, _) in enumerate(lst)
+            if c.get("claim") and not c.get("conflict")]
+    vectors = embeddings.embed([c["claim"] for _, _, c in flat]) if embeddings and merge_repeats and flat else None
+    if vectors is None:
+        return shown, repeated
+    matcher, drop = embeddings.Matcher(embeddings.SAME_CLAIM, same_numbers=True), set()
+    for k, (ref, n, claim) in enumerate(flat):
+        match = matcher.find(vectors[k], claim["claim"], skip=lambda key: key[0] == ref)
+        if match is None:
+            matcher.add((ref, n), vectors[k], claim["claim"])
+            continue
+        home, home_n = match
+        shown[home][home_n][1].append(ref)
+        drop.add((ref, n))
+        repeated.setdefault(ref, {})
+        repeated[ref][home] = repeated[ref].get(home, 0) + 1
+    shown = {ref: [x for n, x in enumerate(lst) if (ref, n) not in drop] for ref, lst in shown.items()}
+    return shown, repeated
+
+
+def build_digest(items, group_by="topic", with_content=True, similar=None, foreign_claims=None, merge_repeats=True):
     """
     Markdown digest for an LLM prompt. Every item gets a short id like [S12]
     so the model can cite it; pass the returned refs to link_citations() to
     turn the ids back into links.
 
     group_by: "topic" (an item appears under its first topic) or "source"
+    similar: {url: n} from uber_brief.trim_digest_items, shown as "+n similar headlines"
+    foreign_claims: most claims shown per article from outside Mexico, the first (most central) ones; a COPY
+    shows none, since its original carries the same claims. None = every claim.
+    merge_repeats: list a claim once when several articles state it (with embeddings; see _claims_to_show).
     Returns (markdown, refs) where refs maps "S12" -> Item.
     """
+    similar = similar or {}
     groups = {}
     for item in items:
         key = item.source if group_by == "source" else (item.topics[0] if item.topics else "other")
         groups.setdefault(key, []).append(item)
+    refs = {f"S{n}": item for n, item in enumerate((i for g in groups.values() for i in g), 1)}
+    ref_of = {item.url: ref for ref, item in refs.items()}
+    outlet_of = {i.url: i.publisher or i.source for i in items}
+    shown, repeated = (_claims_to_show(refs, ref_of, foreign_claims, merge_repeats) if with_content else ({}, {}))
 
-    refs, lines = {}, []
+    lines, refs_iter = [], iter(refs)
     for group, group_items in groups.items():
         lines.append(f"## {group}")
         for item in group_items:
-            ref = f"S{len(refs) + 1}"
-            refs[ref] = item
-            meta = [item.publisher or item.source, item.published[:10] if item.published else ""]
-            if item.country:
-                meta.append(item.country)
+            ref = next(refs_iter)
+            meta = [item.publisher or item.source, item.published[:10] if item.published else "", country_label(item)]
             tags = []
             if item.topics:
                 tags.append("topics: " + ", ".join(item.topics))
             if item.competitors:
                 tags.append("competitors: " + ", ".join(item.competitors))
-            if item.also_in:
-                tags.append(f"also in {len(item.also_in)} other sources")
+            if with_content and item.cluster and item.outlets > 1:  # one outlet: nothing to say
+                tags.append(story_label(item))
+            elif item.also_in_publishers:
+                tags.append(f"same headline in {len(item.also_in_publishers)} other outlet(s), "
+                            "likely copies: not independent confirmation")
+            if with_content and item.copy_of:
+                original = ref_of.get(item.copy_of)
+                source = f"[{original}]" if original else outlet_of.get(item.copy_of, "another outlet")
+                tags.append(f"COPY of {source} ({item.copy_similarity:.0%} same text): not an independent source")
+            if similar.get(item.url):
+                tags.append(f"+{similar[item.url]} similar headlines")
+            if with_content and item.basis:
+                tags.append(f"based on: {item.basis}")
+            for home, n in repeated.get(ref, {}).items():
+                tags.append(f"{n} more claim{'s' if n > 1 else ''} listed under [{home}]")
             new = "NEW " if item.is_new else ""
             lines.append(f"- [{ref}] {new}{item.title} ({', '.join(m for m in meta if m)})"
                          + (f" | {' | '.join(tags)}" if tags else ""))
-            if with_content and (item.content or item.summary):
+            if with_content and item.claims:
+                for claim, also in shown.get(ref, []):
+                    lines.append(f"  - {format_claim(claim, item)}"
+                                 + (f" (also reported in {''.join(f'[{r}]' for r in also)})" if also else ""))
+            elif with_content and (item.content or item.summary):
                 lines.append(f"  {item.content or item.summary}".replace("\n", " ")[:2_000])
         lines.append("")
-    return "\n".join(lines), refs
+    if with_content:
+        lines.extend(_conflict_lines(refs))
+    return "\n".join(lines).rstrip() + "\n", refs
 
 
-def link_citations(text, refs, max_named=1):
+def story_label(item):
+    """'story K3: 4 outlets, 1 original report (2 not compared)': how many independent sources a story has."""
+    outlets = f"{item.outlets} outlet" + ("s" if item.outlets != 1 else "")
+    if not item.original_reports:
+        return f"story {item.cluster}: {outlets}, texts not compared"
+    reports = f"{item.original_reports} original report" + ("s" if item.original_reports != 1 else "")
+    unread = f" ({item.unread_reports} not read)" if item.unread_reports else ""
+    return f"story {item.cluster}: {outlets}, {reports}{unread}"
+
+
+def country_label(item):
+    """The country as the digest shows it: a bare code when it comes from the story or the outlet, "MX?" otherwise."""
+    if item.country_verified:
+        return item.country
+    if item.edition:
+        return f"{item.edition}?"  # unverified: only the Google News edition that found it (explained in the prompt)
+    return ""
+
+
+def _who(claim, item):
+    said_by = (claim.get("said_by") or "").strip()
+    kind = claim.get("said_by_type") or ""
+    if not said_by or kind == "reporter":
+        return f"reported by {said_by or item.publisher or item.source}"
+    return f"{said_by} ({kind}) says" if kind else f"{said_by} says"
+
+
+def format_claim(claim, item):
+    """One claim of the ledger as a digest line: 'Uber (company) says: ... [12,750 pesos; 2026-11] (see N1)'."""
+    extra = [x for x in (claim.get("number"), claim.get("event_date")) if x]
+    text = f"{_who(claim, item)}: {claim.get('claim', '').strip()}"
+    if extra:
+        text += f" [{'; '.join(extra)}]"
+    if conflict := claim.get("conflict"):
+        text += f" (see {conflict['id']})"
+    return text
+
+
+def _conflict_lines(refs):
+    """
+    The 'Outstanding questions' section: claims about the same thing that disagree,
+    as research.find_contradictions() grouped them. Left for the reader to resolve,
+    not for the brief model to pick a winner.
+    """
+    groups = {}
+    for ref, item in refs.items():
+        for claim in item.claims:
+            if conflict := claim.get("conflict"):
+                groups.setdefault(conflict["id"], (conflict, []))[1].append((ref, item, claim))
+    lines = []
+    for cid, (conflict, rows) in sorted(groups.items(), key=lambda g: int(re.sub(r"\D", "", g[0]) or 0)):
+        if len({ref for ref, _, _ in rows}) < 2:
+            continue  # the other side of the disagreement didn't make it into this digest
+        lines.append(f"- {cid} {conflict.get('what', '')}: {conflict.get('kind', 'conflict')}"
+                     + (f" ({conflict['note']})" if conflict.get("note") else ""))
+        for ref, item, claim in rows:
+            figure = "; ".join(x for x in (claim.get("number"), claim.get("event_date")) if x)
+            lines.append(f"  - [{ref}] {_who(claim, item)}: {figure or claim.get('claim', '')}")
+    if not lines:
+        return []
+    return ["## Outstanding questions: figures and dates that disagree",
+            "Sources give different figures or dates for the same thing, or credit one figure to different parties.",
+            "Report both sides with who says each. Do not pick one.",
+            "", *lines, ""]
+
+
+MAX_SOURCES = 3  # links shown per point: the primary sources only (see primary_sources)
+
+
+def primary_sources(items, limit=MAX_SOURCES):
+    """
+    The `limit` items that best stand for a point's sources: original reports before
+    copies, one per original report (research.find_original_reports sets origin),
+    articles that were read before bare headlines, then the earliest first, so the
+    outlet that broke the story leads. limit=None keeps them all, in the order cited.
+    """
+    if limit is None or len(items) <= limit:
+        return items
+    order = {id(item): n for n, item in enumerate(items)}
+    ranked = sorted(items, key=lambda i: (bool(i.copy_of), not (i.claims or i.content),
+                                          i.date.timestamp() if i.date else float("inf"), order[id(i)]))
+    kept, origins = [], set()
+    for item in ranked:
+        if item.origin and item.origin in origins:
+            continue  # another outlet with the same text is already shown
+        origins.add(item.origin or id(item))
+        kept.append(item)
+    kept = kept[:limit] if len(kept) >= limit else (kept + [i for i in ranked if i not in kept])[:limit]
+    return sorted(kept, key=lambda i: order[id(i)])
+
+
+def link_citations(text, refs, max_named=1, max_sources=MAX_SOURCES):
     """
     Replace [S12] ids in LLM output with Markdown links. A point that cites up to
     `max_named` items (by default, a single one) names it after the publisher and
@@ -900,7 +1281,9 @@ def link_citations(text, refs, max_named=1):
     (hovering a number shows its publisher and date):
         ([1](url "El Financiero, Dec 3") [2](url "Expansión, Dec 2") [3](url "Milenio, Dec 1"))
 
-    max_named=None names every source, however many.
+    max_named=None names every source, however many. A point citing more than
+    `max_sources` items links only its primary ones (primary_sources); the brief's
+    scoring still sees every id the model cited.
     """
     def name(item):
         label = item.publisher or item.source
@@ -910,7 +1293,7 @@ def link_citations(text, refs, max_named=1):
 
     def link(match):
         ids = list(dict.fromkeys(re.findall(r"S\d+", match.group(0))))  # in order, without repeats
-        found = [refs[i] for i in ids if i in refs]
+        found = primary_sources([refs[i] for i in ids if i in refs], max_sources)
         unknown = "".join(f"[{i}]" for i in ids if i not in refs)  # left as they are: evaluate() counts them
         if not found:
             return unknown

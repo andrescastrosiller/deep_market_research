@@ -6,48 +6,74 @@ The original `uber/` folder is unchanged, so you can run both and compare the br
 
 ## What changed
 
-| File | Change |
+| File | What it is |
 |---|---|
-| `research.py` | **New.** Article reading with a fast model, deep-dive searches, a disk cache and retries |
-| `uber_deep_research.ipynb` (copy of `uber/uber_brief.ipynb`) | New settings (section 1), a fast-model check (section 5), retries in `run_model` (section 7), the research step (new section **7b**), and it saves the digests (section 9) |
-| `uber_app.py` | Runs the research step too, with two switches on the page: follow-up searches, and reading articles |
-| `uber_scraper.py` | Same file as `uber/uber_scraper.py` (Google News link resolving and story-text extraction included). This folder keeps its own history in `uber_intel.db` |
+| `uber_brief.py` | **The whole pipeline as a module**: settings (`Config`), model catalogue, provider calls, prompts, research step, scoring, saving, and `run_pipeline()`. Edit prompts, models and prices here |
+| `uber_deep_research.ipynb` | A slim notebook: set the options in a `Config`, check the models, run, read the briefs, save. It only calls `uber_brief.py` |
+| `run.py` | The same brief from a terminal: `python run.py`, `python run.py --check`, `python run.py --help` |
+| `uber_app.py` | The same pipeline as a Gradio web page: `python uber_app.py` |
+| `research.py` | The research step: articles read into a claims ledger, deep-dive and identifier searches, original reports vs copies, contradictions, disk cache and retries |
+| `uber_scraper.py` | The news collector (Google News link resolving, story-text extraction, story country). This folder keeps its own history in `uber_intel.db` |
+| `uber_deep_research_original.ipynb` | The previous all-in-one notebook, with every function in its cells, kept for reference |
 
 ## The four ideas
 
 1. **A fast model reads the articles** (llm_osint's `read_link`). Before, the brief got the first 2,000 characters of each page, often menus and cookie banners.
    Now the page's story text is picked out first (`uber_scraper.article_text`: the `<article>`/`<main>` element with the most paragraphs, without menus, banners or lists of links).
-   Now a cheap model (`FAST_MODEL`, Gemini Flash-Lite by default) reads the **whole** article, in chunks, and keeps only the facts listed in `ARTICLE_FIELDS`: numbers, places, dates, who said what. With more than one chunk, a last call merges the notes (map-reduce).
+   Now a cheap model (`FAST_MODEL`, Gemini Flash-Lite by default) reads the **whole** article, in chunks, and returns a **claims ledger** as JSON: every claim with who makes it (`{claim, said_by, said_by_type, entity, metric, number, event_date}`), what the article rests on, the country where the story happens and its identifiers (people, bill, decree and court-case numbers). The chunks' claims are merged in Python.
    Google News links are resolved to the publisher's page first (`resolve_gnews_url`), so the stories that only come through Google News, most Mexican ones, get read too, and the brief cites the publisher's page instead of a Google redirect.
 2. **Deep-dive searches** (llm_osint's knowledge agent). After the first collection, the fast model reads the top headlines and picks follow-up Google News searches, for example `[MX] Uber cierre oficinas San Luis Potosí`.
-   Their stories join the digest, and duplicates are dropped as before. `DEEP_DIVE_ROUNDS = 2` runs a second round, which is told what was already searched.
+   Their stories join the digest. Rounds 2+ (`deep_dive_rounds=2`) search the identifiers from the articles as exact phrases instead (`"expediente 23.736"`, `"Félix Olmo" Uber`), in the edition of the story's country: they find primary sources that headline searches miss.
+   Then, with no model call: stories are grouped into clusters and the outlets' texts compared by 5-word shingles (over 60% the same = a copy), so a story reads "4 outlets, 1 original report"; and claims about the same entity and metric that disagree go to the brief's **Outstanding questions**. The brief also has a **Possible explanations** section, and states something as plain fact only when two independent sources report it.
 3. **Disk cache** (llm_osint's `cache_utils`). Fetched pages and the fast model's answers are kept in `cache/`, which git ignores. A rerun on the same news costs nothing for the research step.
-4. **Retries.** A model call that fails, comes back empty, or returns invalid JSON is retried, up to `RETRIES` times.
+4. **Retries.** A model call that fails, comes back empty, or returns invalid JSON is retried, up to `retries` times.
    A missing key, Ollama not running or a refusal is not retried, because another try can't fix it.
 
-## Settings (section 1)
+## Settings
+
+Every option is a field of `uber_brief.Config`. Set them in the notebook's section 1, or pass flags to `run.py`:
 
 ```python
-FAST_MODEL = "Gemini 3.1 Flash-Lite"  # any label from section 2
-DEEP_DIVE_QUERIES = 4     # 0 = no follow-up searches
-DEEP_DIVE_ROUNDS = 1
-DEEP_DIVE_PER_QUERY = 8
-READ_ARTICLES = True      # False = raw page text, as in uber/
-MAX_ARTICLES = 40
-RETRIES = 2
-USE_CACHE = True
+cfg = brief.Config(
+    models=["Gemini 3.1 Flash-Lite", "Llama 3.2 3B (local)"],
+    fast_model="Gemini 3.1 Flash-Lite",  # research step; any label from MODELS
+    deep_dive_queries=4,                 # 0 = no follow-up searches
+    deep_dive_rounds=2,                  # round 2+: identifier searches
+    deep_dive_per_query=8,
+    read_articles=True,                  # False = raw page text
+    max_articles=40,
+    retries=2,
+    use_cache=True,
+)
 ```
 
 ## Cost
 
-The follow-up searches are free (Google News). The fast model makes one call per round to plan them, plus about one call per article.
+The follow-up searches are free (Google News). The fast model makes one call to plan round 1, plus about one call per article read, including the new articles from the identifier rounds (up to half of `max_articles`). Comparing texts for copies uses only the pages already read: no extra requests and no model call.
 A test run with Gemini Flash-Lite, 3 searches and 8 articles, used ~17k input and ~2k output tokens: well under a cent at Flash-Lite prices.
 40 articles is roughly 5 times that. Now that Google News stories can be read, the 40 are usually all used.
 Resolving a Google News link costs two small requests to Google, no model call, and is cached.
+
+**Keeping Claude's bill down** (the same fixes as `market_research/`, minus prompt caching: this pipeline makes one call per model, so nothing is repeated to cache):
+
+- **A smaller full digest.** Unread headlines from outside Mexico are capped per topic section (`foreign_headlines_per_group = 15`), near-identical unread headlines fold into one line ("+2 similar headlines", `merge_similar_headlines`), articles read from outside Mexico show at most 5 claims (`foreign_claims_per_item`), and a copy shows none. Read articles and Mexican stories are always kept. On the 16 Dec items this cut 272 items to 221, about 11% fewer characters (the Uber digest has less foreign material than the market one). Set the three to `None`/`False` for the old digest.
+- **Effort.** `ModelSpec.effort` sets Claude's thinking depth: `medium` for Sonnet (its default is `high`) and for Opus.
+- **A length limit.** The brief asks for about 1,500 words.
+
+**Embeddings** (`embeddings.py`, `use_embeddings = True`). A small multilingual model, `paraphrase-multilingual-MiniLM-L12-v2` from Hugging Face, runs on the CPU for free (~470 MB, downloaded on first use; `sentence-transformers` in `requirements.txt` adds PyTorch, ~1.5 GB in all). It:
+
+- **groups reworded or translated headlines of one story** that word overlap misses ("Rocío Nahle llevará regulación…" / "…enviará al Congreso iniciativa para regular…"; Spanish, English and Portuguese versions of the Rappi sale story);
+- **lists a repeated claim once**, credited to every article that reports it ("(also reported in [S106])"), so corroboration is kept; claims with different figures, or in an outstanding question, are never merged;
+- **reads different stories first**: the articles to read are reordered so a story's tenth version waits behind other stories.
+
+A score alone isn't enough ("Uber Eats crece en Monterrey" vs "…en Guadalajara" scores 0.89), so `embeddings.compatible()` refuses a match when each text names someone or somewhere the other doesn't, when their figures differ, or when only one is negated ("Rappi no está en venta"). Thresholds: `SAME_STORY = 0.85`, `SAME_CLAIM = 0.90`, calibrated on the 16 Dec headlines. Without the package, or with `use_embeddings = False`, everything falls back to word overlap. Loading the model and embedding ~600 headlines and claims takes about 30 seconds on a laptop CPU.
+
+On the 16 Dec items, embeddings took the digest from 221 to 206 items (15% smaller than the original, against 11% with word overlap alone).
 
 ## Limits
 
 - Google News links are resolved by calling the same Google endpoint its page calls from JavaScript. Google can change it without notice: then the links stop resolving (the log shows `Google News links: 0 resolved`) and those stories go back to headline-only, with no other harm.
 - A resolved page can still be a paywall or block scrapers; it then stays headline-only.
+- Copies are found by reused text, so an outlet that rewrites a press release in its own words counts as an original report. Contradictions are found by matching the model's `entity` and `metric` labels, so two figures labelled very differently can be missed.
 - The fast model can miss or shorten a fact. The briefs still cite the original story, so click through when a point matters.
 - `briefs/digest_<date>_full.md` saves exactly what the models were given, so you can check a brief against it.
