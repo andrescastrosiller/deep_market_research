@@ -1,33 +1,158 @@
-# deep_market_research
+# 🔎 Mexico Delivery & Mobility: Deep Research Briefs
 
-Deep research on the Mexican delivery and ride-hailing market, split out of
-[mx-delivery-briefs](https://github.com/AndresCS11/mx-delivery-briefs).
-Each folder collects the news, adds a research step, and writes the briefs.
+Turn the latest news into an **AI-written, fact-checked competitor brief** for Mexico's delivery and mobility market, with a **research step** that reads the articles, follows up on the leads and flags what doesn't add up.
 
-| Folder | What it covers |
-| --- | --- |
-| [`uber_research/`](uber_research) | Uber: news collection, research step, briefs and a Gradio app |
-| [`market_research/`](market_research) | The same research step, adapted to three companies |
+This is the research edition of [mx-delivery-briefs](https://github.com/andrescastrosiller/mx-delivery-briefs). The research step is based on [llm_osint](https://github.com/sshh12/llm_osint), which researches a subject in rounds instead of in one pass.
 
-## Setup
+| 📁 Folder | 🏢 Covers | 🧠 Code | 📓 Notebook | 🕷️ Scraper |
+|---|---|---|---|---|
+| [`uber_research/`](uber_research) | **Uber**: rides, Uber Eats | `uber_brief.py` | `uber_deep_research.ipynb` | `uber_scraper.py` |
+| [`market_research/`](market_research) | **DiDi, Uber and Rappi in one brief**, plus an **analyst agent** that takes the long view and forecasts | `brief.py` | `market_deep_research.ipynb` | `market_scraper.py` |
+
+In each folder, the main code file (`uber_brief.py` or `brief.py`) holds the whole pipeline: models and prices, prompts, the research step, scoring and saving. **Edit prompts and models there.** The notebook, the command line (`run.py`) and the Uber web app all use it.
+
+Each folder has its own README with the details. `requirements.txt`, `.env.example` and your `.env` are in the main folder and shared by both.
+
+---
+
+## ⚙️ How it works
+
+| Step | What happens |
+|---|---|
+| **1. Collect** 📰 | The scraper reads Google News (Mexico and global editions), Mexican business media and the companies' own channels, and removes duplicates. |
+| **2. Research** 🔍 | A cheap, fast model **reads the full articles** and lists every claim with who makes it. It then plans **follow-up searches**, including exact searches for the names and case numbers it found. |
+| **3. Check** 🧪 | With no model call, the pipeline spots **copies vs original reports** ("4 outlets, 1 original report") and **figures that disagree**. Disagreements go to the brief's *Outstanding questions*. |
+| **4. Write** ✍️ | Every model you pick writes a brief from the same numbered list of sources (`[S1]`, `[S2]`, …): **OpenAI, Claude, Gemini, DeepSeek**, or **free local models** through Ollama. |
+| **5. Compare & save** 💾 | Each brief is scored on citations, made-up sources, sections, cost and time. The briefs and the comparison table go to `briefs/` as Markdown and Word files, with a CSV of every claim. |
+
+> 💡 **Food delivery comes first.** DiDi Food, Uber Eats, Rappi and the technology behind delivery are read first and get their own section at the top of the brief.
+>
+> 🧠 **Optional embeddings.** A small free model running on your computer groups reworded or translated headlines of the same story and lists a repeated claim only once. Without it, everything still works using word overlap.
+
+---
+
+## 🚀 Getting started
+
+### 1. Install
+You need **Python 3.11 or later**.
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate        # on macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
-copy .env.example .env        # then fill in the keys you use
 ```
 
-**Market brief (DiDi, Uber and Rappi), without Jupyter:**
+Activate it:
 
 ```bash
-cd market_research
-python run.py --check     # which models are ready, and the estimated cost
-python run.py             # collect, research, write and save the briefs
-python run.py --help      # every option
+# Windows
+.venv\Scripts\activate
+
+# macOS / Linux
+source .venv/bin/activate
 ```
 
-The code is in `market_research/brief.py`; `market_deep_research.ipynb` is a thin notebook over it.
+Install the packages:
 
-**Uber brief:** open `uber_research/uber_deep_research.ipynb` and run the cells, or run
-`python uber_research/uber_app.py` for the same brief as a web app.
+```bash
+pip install -r requirements.txt
+```
+
+> ⚠️ `sentence-transformers` (for the embeddings) brings in PyTorch, about **1.5 GB**. To skip it, delete its line from `requirements.txt` before installing.
+
+### 2. Add your API keys 🔑
+In the main folder, copy `.env.example` to `.env` (both folders find it from there):
+
+```bash
+copy .env.example .env      # Windows
+cp .env.example .env        # macOS / Linux
+```
+
+Then add keys **only for the providers you'll use**:
+
+| Provider | Key |
+|---|---|
+| OpenAI | `OPENAI_API_KEY` |
+| Claude | `ANTHROPIC_API_KEY` |
+| Gemini | `GOOGLE_API_KEY` (the default research model is Gemini Flash-Lite, so this one is the most useful) |
+| DeepSeek | `DEEPSEEK_API_KEY` |
+
+### 3. (Optional) Use free local models 🖥️
+1. Install [Ollama](https://ollama.com) and keep it running.
+2. Pull a model:
+   ```bash
+   ollama pull llama3.2
+   ```
+
+### 4. Run it ▶️
+**From a terminal**, no Jupyter needed. From a folder, with `.venv` active:
+
+```bash
+cd market_research          # or: cd uber_research
+python run.py --check       # which models are ready, and the estimated cost (no API calls)
+python run.py               # collect, research, write and save the briefs in briefs/
+python run.py --models "Claude Haiku 5.5" "DeepSeek V3 (chat)" --days 7
+python run.py --list-models # every model you can pick
+python run.py --help        # every option
+```
+
+In `market_research/`, `--analyst` also runs the analyst agent:
+
+```bash
+python run.py --analyst "Claude Sonnet 5.5"
+```
+
+**Or in a notebook:**
+1. Open `market_research/market_deep_research.ipynb` or `uber_research/uber_deep_research.ipynb` in **Jupyter** or **VS Code**.
+2. Select the **`.venv`** kernel.
+3. Pick your models in the first section.
+4. Click **Run All**.
+
+### 5. Or use the web app 🖱️ (Uber)
+Prefer clicking? Tick the models, choose how many days of news, click **Run the brief**, and read each brief on the page as it finishes:
+
+```bash
+python uber_research/uber_app.py
+```
+
+It opens in your browser.
+
+---
+
+## 💰 What it costs
+
+- The follow-up searches are **free** (Google News).
+- The research step with Gemini Flash-Lite costs **well under a cent** per run.
+- Pages and answers are **cached**, so a rerun on the same news costs nothing for the research step.
+- The writer models cost the most, so run `python run.py --check` to see the estimate before you start. Local models through Ollama are free.
+
+---
+
+## 🔒 What stays on your computer
+
+`.gitignore` keeps these files out of the repository:
+
+| File | What it is |
+|---|---|
+| `.env` | Your API keys |
+| `*.db` | Each scraper's memory of stories it has already seen, so `--only-new` briefs only on new stories. It's created on the first run. |
+| `briefs/` | Your generated briefs, comparison tables and CSVs |
+| `cache/` | Pages and model answers saved by the research step |
+
+---
+
+## 🤝 Using the scrapers responsibly
+
+- **What they read:** public news only. That means Google News searches, Mexican business media, the companies' own newsrooms and Rappi's public promotion terms.
+- **How much:** a small number of requests per run. Please keep it that way.
+- **Scheduling or scaling up?** Check each site's terms first.
+- **Double-check the briefs.** They're written by AI. Every point cites its source, and `briefs/digest_<date>_full.md` shows exactly what the models were given, but check the links before acting on anything.
+
+---
+
+## 🔗 See also
+
+- **[mx-delivery-briefs](https://github.com/andrescastrosiller/mx-delivery-briefs)**: the original briefs without the research step, one folder per company (Uber, DiDi, Rappi) plus the whole market.
+- **[llm_osint](https://github.com/sshh12/llm_osint)**: where the research-in-rounds idea comes from.
+
+## 📄 License
+
+[MIT](LICENSE)
