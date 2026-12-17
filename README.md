@@ -153,6 +153,9 @@ It opens in your browser.
 - **[mx-delivery-briefs](https://github.com/andrescastrosiller/mx-delivery-briefs)**: the original briefs without the research step, one folder per company (Uber, DiDi, Rappi) plus the whole market.
 - **[llm_osint](https://github.com/sshh12/llm_osint)**: where the research-in-rounds idea comes from.
 
-## 📄 License
+## 🛡️ License
 
-[MIT](LICENSE)
+This project is licensed under the [MIT License](LICENSE). You are free to use, modify, and share this project with proper attribution.
+
+## 🌟 About Me
+Hi there! I'm **Andres Castro Siller**, a Data Scientist and Ecologist on a mission to share knowledge and make working with data enjoyable and engaging!
