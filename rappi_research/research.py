@@ -168,20 +168,27 @@ def parse_json_object(text: str) -> dict:
     return data
 
 
+def _rate_limited(error):
+    """A quota or rate-limit refusal (HTTP 429): it clears within a minute, so it needs a longer wait."""
+    text = str(error)[:300].lower()
+    return getattr(error, "status_code", None) == 429 or "429" in text or "rate limit" in text or "quota" in text
+
+
 def call_with_retries(call: Callable[[], tuple[str, int, int]], attempts: int = 3, wait: float = 2.0,
-                      no_retry: tuple[type[BaseException], ...] = (RuntimeError,)):
+                      no_retry: tuple[type[BaseException], ...] = (RuntimeError,), rate_limit_wait: float = 20.0):
     """
     Run call() -> (text, input_tokens, output_tokens) until it returns some text,
     at most `attempts` times. Errors in `no_retry` (the notebook raises RuntimeError
     for a missing key, Ollama not running, a refusal, ...) fail at once: trying
     again can't fix them. Tokens of every attempt are added up, since every
-    attempt is billed.
+    attempt is billed. After a rate-limit refusal the wait is `rate_limit_wait`
+    seconds times the attempt (20 s, then 40 s): per-minute quotas need that long.
     """
     total_in = total_out = 0
     error: BaseException = EmptyAnswer("The model returned an empty answer")
     for attempt in range(max(attempts, 1)):
         if attempt:
-            time.sleep(wait * attempt)
+            time.sleep((rate_limit_wait if _rate_limited(error) else wait) * attempt)
         try:
             text, tokens_in, tokens_out = call()
         except no_retry:

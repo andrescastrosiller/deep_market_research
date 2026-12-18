@@ -15,6 +15,25 @@ In each folder, the main code file (`uber_brief.py`, `didi_brief.py`, `rappi_bri
 
 Each folder has its own README with the details. `requirements.txt`, `.env.example` and your `.env` are in the main folder and shared by all of them.
 
+## 🆕 What's new
+
+- **DiDi and Rappi briefs** (`didi_research/`, `rappi_research/`). They have the same research step as the Uber brief, plus each company's own keywords, sources and sections:
+  - **DiDi:** stories about other people called "Didi" are filtered out. It has its own sections for DiDi Food, DiDi Card and loans, and the parent, DiDi Global.
+  - **Rappi:** the brief includes every promotion in force from Rappi's own terms and conditions. It also covers Turbo, RappiCard and its other Latin American markets.
+- **Smaller Claude bills.**
+  - Opus and Sonnet now run at `medium` effort.
+  - The full digest is trimmed: fewer foreign headlines, and near-identical headlines are folded into one line.
+  - Each brief has a target length.
+  - The analyst agent reuses its shared material through prompt caching.
+  - On the 16 Dec data, trimming plus the embeddings below cut the market digest by 39%.
+- **Embeddings** (`embeddings.py`, optional). A small multilingual model runs for free on your computer. It:
+  - spots reworded or translated headlines of one story;
+  - lists a repeated claim once, with every article that reports it;
+  - spreads the articles the research step reads over different stories.
+
+  A guard stops it merging stories that differ in a place, company, figure or negation ("Monterrey" vs "Guadalajara").
+- **Retries that respect rate limits.** When a provider refuses a call for going over its quota (HTTP 429), the retry now waits 20 s and then 40 s, instead of 2 s and 4 s. Before, Gemini's per-minute quota could make articles count as having no claims.
+
 ---
 
 ## ⚙️ How it works
@@ -125,6 +144,7 @@ It opens in your browser.
 - The research step with Gemini Flash-Lite costs **well under a cent** per run.
 - Pages and answers are **cached**, so a rerun on the same news costs nothing for the research step.
 - The writer models cost the most, so run `python run.py --check` to see the estimate before you start. Local models through Ollama are free.
+- On Gemini's free tier, run one brief at a time: two runs at once can exceed its per-minute quota.
 
 ---
 
