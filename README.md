@@ -7,11 +7,13 @@ This is the research edition of [mx-delivery-briefs](https://github.com/andresca
 | 📁 Folder | 🏢 Covers | 🧠 Code | 📓 Notebook | 🕷️ Scraper |
 |---|---|---|---|---|
 | [`uber_research/`](uber_research) | **Uber**: rides, Uber Eats | `uber_brief.py` | `uber_deep_research.ipynb` | `uber_scraper.py` |
+| [`didi_research/`](didi_research) | **DiDi**: rides, DiDi Food, DiDi Card and the parent, DiDi Global | `didi_brief.py` | `didi_deep_research.ipynb` | `didi_scraper.py` |
+| [`rappi_research/`](rappi_research) | **Rappi**: delivery, Turbo, RappiCard, plus its **promotions in force** (its own T&C) | `rappi_brief.py` | `rappi_deep_research.ipynb` | `rappi_scraper.py` |
 | [`market_research/`](market_research) | **DiDi, Uber and Rappi in one brief**, plus an **analyst agent** that takes the long view and forecasts | `brief.py` | `market_deep_research.ipynb` | `market_scraper.py` |
 
-In each folder, the main code file (`uber_brief.py` or `brief.py`) holds the whole pipeline: models and prices, prompts, the research step, scoring and saving. **Edit prompts and models there.** The notebook, the command line (`run.py`) and the Uber web app all use it.
+In each folder, the main code file (`uber_brief.py`, `didi_brief.py`, `rappi_brief.py` or `brief.py`) holds the whole pipeline: models and prices, prompts, the research step, scoring and saving. **Edit prompts and models there.** The notebook, the command line (`run.py`) and the company web apps all use it.
 
-Each folder has its own README with the details. `requirements.txt`, `.env.example` and your `.env` are in the main folder and shared by both.
+Each folder has its own README with the details. `requirements.txt`, `.env.example` and your `.env` are in the main folder and shared by all of them.
 
 ---
 
@@ -86,7 +88,7 @@ Then add keys **only for the providers you'll use**:
 **From a terminal**, no Jupyter needed. From a folder, with `.venv` active:
 
 ```bash
-cd market_research          # or: cd uber_research
+cd market_research          # or: cd uber_research, didi_research, rappi_research
 python run.py --check       # which models are ready, and the estimated cost (no API calls)
 python run.py               # collect, research, write and save the briefs in briefs/
 python run.py --models "Claude Haiku 5.5" "DeepSeek V3 (chat)" --days 7
@@ -101,16 +103,16 @@ python run.py --analyst "Claude Sonnet 5.5"
 ```
 
 **Or in a notebook:**
-1. Open `market_research/market_deep_research.ipynb` or `uber_research/uber_deep_research.ipynb` in **Jupyter** or **VS Code**.
+1. Open a folder's notebook (`market_deep_research.ipynb`, `uber_deep_research.ipynb`, `didi_deep_research.ipynb` or `rappi_deep_research.ipynb`) in **Jupyter** or **VS Code**.
 2. Select the **`.venv`** kernel.
 3. Pick your models in the first section.
 4. Click **Run All**.
 
-### 5. Or use the web app 🖱️ (Uber)
+### 5. Or use the web app 🖱️ (Uber, DiDi, Rappi)
 Prefer clicking? Tick the models, choose how many days of news, click **Run the brief**, and read each brief on the page as it finishes:
 
 ```bash
-python uber_research/uber_app.py
+python uber_research/uber_app.py     # or didi_research/didi_app.py, rappi_research/rappi_app.py
 ```
 
 It opens in your browser.
